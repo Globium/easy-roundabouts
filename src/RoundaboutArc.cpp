@@ -29,7 +29,6 @@ constexpr size_t mouseHeldRva = 0xa54e90;
 constexpr size_t mousePressedRva = 0xa54e91;
 constexpr size_t worldPointerRva = 0x9941f0;
 constexpr size_t debugDrawContextRva = 0x9eacd0;
-constexpr size_t hudFontPointerRva = 0x994208;
 constexpr size_t roadPlannerOffset = 0xf7a0;
 constexpr size_t railPlannerOffset = 0xf908;
 constexpr size_t dragOffset = 0xd2ac;
@@ -89,7 +88,6 @@ using DrawLine = void (*)(void*, const Point*, const Point*, uint32_t, void*);
 struct Point2 { float x, y; };
 using TerrainSize = Point2* (*)(void*, Point2*);
 using TerrainResolution = int (*)(void*);
-using PrintText = void (*)(void*, float, float, uint32_t, const wchar_t*, ...);
 using TerrainHeight = float (*)(void*, const Point*);
 using InputAxis = float (*)(void*, char*, int*, float, float);
 using RefreshInput = void (*)(void*, HWND, void*);
@@ -112,7 +110,6 @@ DrawLine nativeDrawLine = nullptr;
 TerrainHeight terrainHeight = nullptr;
 TerrainSize terrainSize = nullptr;
 TerrainResolution terrainResolution = nullptr;
-PrintText printText = nullptr;
 InputAxis nativeInputAxis = nullptr;
 RefreshInput previousRefresh = nullptr;
 InputButton nativeButtonDown = nullptr;
@@ -432,32 +429,59 @@ void publishPreview(const Ring& ring, const Point& cursor) {
 }
 
 void diameterLabel(const Ring& ring, wchar_t* buffer, size_t count) {
-    if (ring.gridCell > 0)
-        std::swprintf(buffer, count, L"Диаметр: %.2f м  (%.1f G)",
-                      2.0 * ring.radius, 2.0 * ring.radius / ring.gridCell);
-    else
-        std::swprintf(buffer, count, L"Диаметр: %.2f м", 2.0 * ring.radius);
+    std::swprintf(buffer, count, L"D=%.2fm", 2.0 * ring.radius);
 }
 
 void drawDiameter(const Ring& ring) {
-    static thread_local bool logged = false;
-    if (!printText) {
-        if (!logged) host->log("[Roundabout Arc] Diameter HUD unavailable: font import missing.");
-        logged = true;
-        return;
-    }
-    auto* font = read<void*>(host->exeBase, hudFontPointerRva);
-    if (!font || !host->readablePtr(font, sizeof(void*))) {
-        if (!logged) host->log("[Roundabout Arc] Diameter HUD waiting for a readable game font.");
-        logged = true;
-        return;
-    }
-    if (!logged) host->log("[Roundabout Arc] Drawing diameter HUD after panel flush.");
-    logged = true;
+    if (!nativeDrawLine) return;
+    const auto* world = read<const unsigned char*>(host->exeBase, worldPointerRva);
+    if (!world || !host->readablePtr(world + terrainOffset, sizeof(void*))) return;
+    auto* terrain = read<void*>(world, terrainOffset);
+    if (!terrain) return;
+    // Use the same proven world-space renderer as the ring outline.
+    const float height = std::clamp(ring.radius * 0.08f, 2.0f, 10.0f);
+    const auto line = [&](float x1, float y1, float x2, float y2, float origin, float baseline) {
+        alignas(16) Point a{origin + x1 * height, ring.center.y, baseline + y1 * height};
+        alignas(16) Point b{origin + x2 * height, ring.center.y, baseline + y2 * height};
+        if (!ground(a, terrain) || !ground(b, terrain)) return;
+        a.y += 0.8f; b.y += 0.8f;
+        nativeDrawLine(host->exeBase + debugDrawContextRva, &a, &b, 0xffffff40, nullptr);
+    };
+    const auto text = [&](const wchar_t* value, float baseline) {
+        const size_t length = std::wcslen(value);
+        float x = ring.center.x - (static_cast<float>(length) * 0.8f - 0.2f) * height / 2;
+        constexpr float segments[7][4] = {
+            {0,1,0.6f,1}, {0.6f,1,0.6f,0.5f}, {0.6f,0.5f,0.6f,0},
+            {0,0,0.6f,0}, {0,0.5f,0,0}, {0,1,0,0.5f}, {0,0.5f,0.6f,0.5f}
+        };
+        constexpr unsigned digits[10] = {0x3f,0x06,0x5b,0x4f,0x66,0x6d,0x7d,0x07,0x7f,0x6f};
+        for (const auto* ch = value; *ch; ++ch, x += 0.8f * height) {
+            const auto stroke = [&](float a, float b, float c, float d) { line(a,b,c,d,x,baseline); };
+            if (*ch >= L'0' && *ch <= L'9') {
+                const auto mask = digits[*ch - L'0'];
+                for (unsigned i = 0; i < 7; ++i) if (mask & (1u << i))
+                    stroke(segments[i][0], segments[i][1], segments[i][2], segments[i][3]);
+            } else if (*ch == L'D') {
+                stroke(0,0,0,1); stroke(0,1,0.35f,1); stroke(0.35f,1,0.6f,0.75f);
+                stroke(0.6f,0.75f,0.6f,0.25f); stroke(0.6f,0.25f,0.35f,0); stroke(0.35f,0,0,0);
+            } else if (*ch == L'=') { stroke(0,0.65f,0.6f,0.65f); stroke(0,0.35f,0.6f,0.35f); }
+            else if (*ch == L'.') { stroke(0.25f,0,0.35f,0); stroke(0.3f,0,0.3f,0.1f); }
+            else if (*ch == L'm') {
+                stroke(0,0,0,0.65f); stroke(0,0.65f,0.3f,0.4f);
+                stroke(0.3f,0.4f,0.6f,0.65f); stroke(0.6f,0.65f,0.6f,0);
+            } else if (*ch == L'G') {
+                stroke(0.6f,1,0,1); stroke(0,1,0,0); stroke(0,0,0.6f,0);
+                stroke(0.6f,0,0.6f,0.5f); stroke(0.6f,0.5f,0.3f,0.5f);
+            }
+        }
+    };
     wchar_t label[96]{};
     diameterLabel(ring, label, std::size(label));
-    printText(font, 0.026f, 0.121f, 0xff000000, L"%ls", label);
-    printText(font, 0.025f, 0.120f, 0xffffffff, L"%ls", label);
+    text(label, ring.center.z + height * 1.5f);
+    if (ring.gridCell > 0) {
+        std::swprintf(label, std::size(label), L"%.1fG", 2.0 * ring.radius / ring.gridCell);
+        text(label, ring.center.z - height * 2.5f);
+    }
 }
 
 void endPanelDraw(void* panel) {
@@ -475,8 +499,7 @@ void endPanelDraw(void* panel) {
     if (render) {
         renderedSerial = snapshot.serial;
         drawRing(snapshot.ring, snapshot.cursor);
-        // C3D_FONT::PrintLeftUnicode owns its own Begin/End draw calls.
-        // Render it after the panel flush, so queued UI cannot cover it.
+        // Diameter strokes share the outline render stage and need no UI font.
         drawDiameter(snapshot.ring);
     }
 }
@@ -895,9 +918,6 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
     if (!size || !*size || !resolution || !*resolution) return 1;
     terrainSize = reinterpret_cast<TerrainSize>(*size);
     terrainResolution = reinterpret_cast<TerrainResolution>(*resolution);
-    auto** text = api->findIatSlot(api->exeModule, "C3DDLL64.dll",
-                                 "?PrintLeftUnicode@C3D_FONT@@QEAAXMMKPEB_WZZ");
-    if (text) printText = reinterpret_cast<PrintText>(*text);
     auto** draw = api->findIatSlot(api->exeModule, "C3DDLL64.dll",
         "?DebugDrawLine@C3D_MIDDLEPOINT@@QEAAXVC3DVECTOR3@@0KPEAVC3DMATRIX@@@Z");
     if (draw) nativeDrawLine = reinterpret_cast<DrawLine>(*draw);
@@ -912,7 +932,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         }
     }
     info->name = "Roundabout Arc";
-    info->version = "0.4.2-hud-prototype";
+    info->version = "0.4.3-label-prototype";
     return 0;
 }
 

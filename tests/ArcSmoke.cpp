@@ -24,10 +24,9 @@ std::array<unsigned char, 0xfa00> controllerMemory;
 size_t rebuilds, nativeCalls;
 int expectedKind = 2, expectedSurface = 3;
 bool altHeld, rHeld, ctrlHeld, shiftHeld, f6Held;
-size_t buttonCalls, panelCalls, lineCalls, textCalls;
+size_t buttonCalls, panelCalls, lineCalls, labelCalls;
 float terrainExtent = 20480;
-std::wstring lastLabel;
-size_t panelsAtText, linesAtText;
+size_t panelsAtLabel;
 
 template <class T> void put(Object object, size_t offset, T value) {
     std::memcpy(object + offset, &value, sizeof(value));
@@ -137,15 +136,19 @@ void refreshStub(Object, Object) {}
 void nativeToolStub(Object, int, int) { ++nativeCalls; }
 bool buttonStub(void*, char*) { ++buttonCalls; return true; }
 void panelStub(void*) { ++panelCalls; }
-void lineStub(void*, const Point*, const Point*, uint32_t, void*) { ++lineCalls; }
+void lineStub(void*, const Point* a, const Point* b, uint32_t color, void*) {
+    ++lineCalls;
+    if (color == 0xffffff40) {
+        ++labelCalls; panelsAtLabel = panelCalls;
+        assert(std::isfinite(a->x) && std::isfinite(b->z));
+        assert(std::abs(a->y - 2.8f) < 0.001f && std::abs(b->y - 2.8f) < 0.001f);
+    }
+}
 void logStub(const char*, ...) {}
 int readableStub(const void* ptr, size_t) { return ptr != nullptr; }
 float terrainStub(void*, const Point*) { return 2.0f; }
 Point2* sizeStub(void*, Point2* result) { *result = {terrainExtent, terrainExtent}; return result; }
 int resolutionStub(void*) { return 2048; }
-void textStub(void*, float, float, uint32_t, const wchar_t*, ...) {
-    ++textCalls; panelsAtText = panelCalls; linesAtText = lineCalls;
-}
 
 void setup() {
     active.clear();
@@ -455,18 +458,18 @@ int main() {
     labelRing.radius = 4 * g; labelRing.gridCell = g;
     wchar_t label[96]{};
     diameterLabel(labelRing, label, std::size(label));
-    assert(std::wcsstr(label, L"78.12") && std::wcsstr(label, L"8.0 G"));
-    nativeEndPanelDraw = panelStub; nativeDrawLine = lineStub; printText = textStub;
-    put(image.data(), hudFontPointerRva, manager.data());
+    assert(std::wcscmp(label, L"D=78.12m") == 0);
+    nativeEndPanelDraw = panelStub; nativeDrawLine = lineStub;
     altHeld = rHeld = true;
     assert(makeRing({10,2,20}, 4 * g, nullptr, labelRing));
     publishPreview(labelRing, {10,2,20});
-    const auto previousPanels = panelCalls, previousLines = lineCalls;
+    const auto previousPanels = panelCalls, previousLines = lineCalls, previousLabels = labelCalls;
     endPanelDraw(nullptr);
-    assert(textCalls == 2 && panelsAtText == previousPanels + 1 && linesAtText > previousLines);
+    assert(labelCalls > previousLabels + 20 && panelsAtLabel == previousPanels + 1 && lineCalls > previousLines);
+    const auto renderedLabels = labelCalls;
     endPanelDraw(nullptr);
-    assert(textCalls == 2);
+    assert(labelCalls == renderedLabels);
     terrainExtent = 20480;
 
-    std::puts("Grid fifths, whole-grid endpoints, diameter HUD, rail hook, independent radii, extended geometry, ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
+    std::puts("Grid fifths, whole-grid endpoints, diameter line glyphs, rail hook, independent radii, extended geometry, ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
 }
