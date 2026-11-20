@@ -10,7 +10,7 @@ namespace {
 std::array<unsigned char, 0xa9d000> image;
 std::array<unsigned char, 0x800> manager;
 std::array<unsigned char, 20> previewStart, previewEnd;
-std::array<std::array<unsigned char, 150>, 8> nodes, pieces;
+std::array<std::array<unsigned char, 512>, 8> nodes, pieces;
 std::vector<Object> active;
 size_t nodeCount, pieceCount, commits, removes;
 size_t failAfter;
@@ -20,7 +20,7 @@ bool mergeAll;
 size_t splits;
 std::array<std::array<Sample, 10>, 8> edgeSamples;
 std::array<unsigned char, 0x1000> worldMemory;
-std::array<unsigned char, 0xf800> controllerMemory;
+std::array<unsigned char, 0xfa00> controllerMemory;
 size_t rebuilds, nativeCalls;
 int expectedKind = 2, expectedSurface = 3;
 bool altHeld, rHeld, ctrlHeld, shiftHeld, f6Held;
@@ -45,6 +45,7 @@ Object nodeAt(const Point& point) {
 }
 uintptr_t routeStub(Object p, const Point* point, int kind, int surface, uint8_t, uint8_t, uint8_t,
                     const SampleList* list, uint8_t, uint8_t) {
+    assert(p == manager.data());
     assert(kind == expectedKind && surface == expectedSurface && list->end == list->capacity && list->end > list->begin);
     auto* node = nodeAt(*point);
     p[endAttachedOffset] = node != nullptr;
@@ -73,7 +74,7 @@ void setEdgeSamples(Object edge) {
     if (travel <= 0) travel += 6.28318530718f;
     for (size_t i = 0; i < samples.size(); ++i) {
         const float angle = start + travel * float(i + 1) / float(samples.size() + 1);
-        samples[i] = {{10 + 35 * std::cos(angle), 2, 20 + 35 * std::sin(angle)}, {11,22,33}};
+        samples[i] = {{10 + state.radius * std::cos(angle), 2, 20 + state.radius * std::sin(angle)}, {11,22,33}};
     }
     put(edge, 0x08, samples.data());
     put(edge, 0x10, samples.data() + samples.size());
@@ -150,6 +151,7 @@ void setup() {
     splits = rebuilds = nativeCalls = 0;
     state = {};
     state.radius = 35;
+    roadRadius = 35; railRadius = 150;
     put(image.data(), worldPointerRva, worldMemory.data());
     put(worldMemory.data(), terrainOffset, worldMemory.data());
     put(nodes[0].data(), 4, Point{-800, 2, -800});
@@ -179,6 +181,7 @@ int main() {
     nativeRebuildEdge = rebuildStub;
     nativeRefreshNode = refreshStub;
     nativeRoadTool = nativeToolStub;
+    nativeRailTool = nativeToolStub;
     nativeResetPreview = resetStub;
 
     ActivationBinding parsed;
@@ -203,7 +206,7 @@ int main() {
 
     Ring ring;
     const Point center{10, 0, 20};
-    for (float radius : {15.0f, 35.0f, 100.0f}) {
+    for (float radius : {15.0f, 35.0f, 100.0f, 150.0f, 500.0f}) {
         assert(makeRing(center, radius, nullptr, ring));
         for (size_t i = 0; i < ring.spans * 4; ++i) {
             const auto& p = ring.points[i];
@@ -355,5 +358,62 @@ int main() {
         assert(commits == 0 && nativeCalls == 1);
     }
 
-    std::puts("Ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
+    // Rail hook must use the rail manager, preserving type and electrification.
+    for (const auto variant : {std::array<int,2>{0,0}, {1,0}, {2,0}, {0,1}}) {
+        setup();
+        expectedKind = variant[0]; expectedSurface = variant[1];
+        put(controllerMemory.data(), roadPlannerOffset, static_cast<Object>(nullptr));
+        put(controllerMemory.data(), railPlannerOffset, manager.data());
+        put(controllerMemory.data(), cursorOffset, Point{10,2,20});
+        image[mousePressedRva] = image[mouseHeldRva] = 0;
+        altHeld = rHeld = true;
+        railTool(controllerMemory.data(), expectedKind, expectedSurface);
+        assert(state.railway && state.radius == 150 && preview.ring.halfWidth == 1.5f);
+        state.wheelSteps = 1;
+        railTool(controllerMemory.data(), expectedKind, expectedSurface);
+        assert(state.radius == 155);
+        state.wheelSteps = -1;
+        railTool(controllerMemory.data(), expectedKind, expectedSurface);
+        image[mousePressedRva] = image[mouseHeldRva] = 1;
+        railTool(controllerMemory.data(), expectedKind, expectedSurface);
+        assert(commits == 4 && removes == 0 && nativeCalls == 0 && rebuilds > 0);
+        assert(read<Object>(active[1], edgeStartOffset) == read<Object>(active.back(), edgeEndOffset));
+        // Release the activation before LMB: native track placement must stay blocked.
+        altHeld = false; image[mousePressedRva] = 0;
+        railTool(controllerMemory.data(), expectedKind, expectedSurface);
+        assert(state.swallowRelease && nativeCalls == 0);
+        image[mouseHeldRva] = 0;
+        railTool(controllerMemory.data(), expectedKind, expectedSurface);
+        railTool(controllerMemory.data(), expectedKind, expectedSurface);
+        assert(!state.swallowRelease && nativeCalls == 1);
+    }
+    for (const auto variant : {std::array<int,2>{4,0}, {10,0}, {20,0}, {100,0}, {0,2}}) {
+        setup();
+        altHeld = rHeld = true;
+        railTool(controllerMemory.data(), variant[0], variant[1]);
+        assert(commits == 0 && nativeCalls == 1 && !state.enabled);
+    }
+    setup();
+    altHeld = rHeld = true;
+    image[mousePressedRva] = image[mouseHeldRva] = 0;
+    railTool(controllerMemory.data(), 1, 0);
+    state.wheelSteps = 1000;
+    railTool(controllerMemory.data(), 1, 0);
+    assert(state.radius == 500 && preview.ring.spans <= maxArcSpans);
+    state.wheelSteps = -1000;
+    railTool(controllerMemory.data(), 1, 0);
+    assert(state.radius == 50);
+    // Switching networks retains independent wheel radii.
+    put(controllerMemory.data(), roadPlannerOffset, manager.data());
+    put(controllerMemory.data(), railPlannerOffset, worldMemory.data());
+    roadTool(controllerMemory.data(), 1, 0);
+    assert(!state.railway && state.radius == 35 && preview.ring.halfWidth == 3.5f);
+    state.wheelSteps = 1;
+    roadTool(controllerMemory.data(), 1, 0);
+    railTool(controllerMemory.data(), 1, 0);
+    assert(state.railway && state.radius == 50);
+    roadTool(controllerMemory.data(), 1, 0);
+    assert(!state.railway && state.radius == 37);
+
+    std::puts("Rail hook, independent radii, extended geometry, ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
 }
