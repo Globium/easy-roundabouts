@@ -429,11 +429,14 @@ void publishPreview(const Ring& ring, const Point& cursor) {
 }
 
 void diameterLabel(const Ring& ring, wchar_t* buffer, size_t count) {
-    std::swprintf(buffer, count, L"D=%.2fm", 2.0 * ring.radius);
+    if (!(ring.gridCell > 0)) { if (count) buffer[0] = 0; return; }
+    const double cells = 2.0 * ring.radius / ring.gridCell;
+    const bool whole = std::abs(cells - std::round(cells)) < 0.0001;
+    std::swprintf(buffer, count, whole ? L"%.0f" : L"%.1f", cells);
 }
 
 void drawDiameter(const Ring& ring) {
-    if (!nativeDrawLine) return;
+    if (!nativeDrawLine || !(ring.gridCell > 0)) return;
     const auto* world = read<const unsigned char*>(host->exeBase, worldPointerRva);
     if (!world || !host->readablePtr(world + terrainOffset, sizeof(void*))) return;
     auto* terrain = read<void*>(world, terrainOffset);
@@ -461,27 +464,14 @@ void drawDiameter(const Ring& ring) {
                 const auto mask = digits[*ch - L'0'];
                 for (unsigned i = 0; i < 7; ++i) if (mask & (1u << i))
                     stroke(segments[i][0], segments[i][1], segments[i][2], segments[i][3]);
-            } else if (*ch == L'D') {
-                stroke(0,0,0,1); stroke(0,1,0.35f,1); stroke(0.35f,1,0.6f,0.75f);
-                stroke(0.6f,0.75f,0.6f,0.25f); stroke(0.6f,0.25f,0.35f,0); stroke(0.35f,0,0,0);
-            } else if (*ch == L'=') { stroke(0,0.65f,0.6f,0.65f); stroke(0,0.35f,0.6f,0.35f); }
-            else if (*ch == L'.') { stroke(0.25f,0,0.35f,0); stroke(0.3f,0,0.3f,0.1f); }
-            else if (*ch == L'm') {
-                stroke(0,0,0,0.65f); stroke(0,0.65f,0.3f,0.4f);
-                stroke(0.3f,0.4f,0.6f,0.65f); stroke(0.6f,0.65f,0.6f,0);
-            } else if (*ch == L'G') {
-                stroke(0.6f,1,0,1); stroke(0,1,0,0); stroke(0,0,0.6f,0);
-                stroke(0.6f,0,0.6f,0.5f); stroke(0.6f,0.5f,0.3f,0.5f);
+            } else if (*ch == L'.') {
+                stroke(0.25f,0,0.35f,0); stroke(0.3f,0,0.3f,0.1f);
             }
         }
     };
     wchar_t label[96]{};
     diameterLabel(ring, label, std::size(label));
     text(label, ring.center.z + height * 1.5f);
-    if (ring.gridCell > 0) {
-        std::swprintf(label, std::size(label), L"%.1fG", 2.0 * ring.radius / ring.gridCell);
-        text(label, ring.center.z - height * 2.5f);
-    }
 }
 
 void endPanelDraw(void* panel) {
@@ -932,7 +922,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         }
     }
     info->name = "Roundabout Arc";
-    info->version = "0.4.3-label-prototype";
+    info->version = "0.4.4-label-prototype";
     return 0;
 }
 
