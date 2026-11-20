@@ -24,7 +24,9 @@ std::array<unsigned char, 0xfa00> controllerMemory;
 size_t rebuilds, nativeCalls;
 int expectedKind = 2, expectedSurface = 3;
 bool altHeld, rHeld, ctrlHeld, shiftHeld, f6Held;
-size_t buttonCalls, panelCalls, lineCalls;
+size_t buttonCalls, panelCalls, lineCalls, textCalls;
+float terrainExtent = 20480;
+std::wstring lastLabel;
 
 template <class T> void put(Object object, size_t offset, T value) {
     std::memcpy(object + offset, &value, sizeof(value));
@@ -138,6 +140,9 @@ void lineStub(void*, const Point*, const Point*, uint32_t, void*) { ++lineCalls;
 void logStub(const char*, ...) {}
 int readableStub(const void* ptr, size_t) { return ptr != nullptr; }
 float terrainStub(void*, const Point*) { return 2.0f; }
+Point2* sizeStub(void*, Point2* result) { *result = {terrainExtent, terrainExtent}; return result; }
+int resolutionStub(void*) { return 2048; }
+void textStub(void*, float, float, uint32_t, const wchar_t*, ...) { ++textCalls; }
 
 void setup() {
     active.clear();
@@ -151,7 +156,7 @@ void setup() {
     splits = rebuilds = nativeCalls = 0;
     state = {};
     state.radius = 35;
-    roadRadius = 35; railRadius = 150;
+    roadRadiusTicks = 20; railRadiusTicks = 75;
     put(image.data(), worldPointerRva, worldMemory.data());
     put(worldMemory.data(), terrainOffset, worldMemory.data());
     put(nodes[0].data(), 4, Point{-800, 2, -800});
@@ -172,6 +177,8 @@ int main() {
     api.log = logStub;
     host = &api;
     terrainHeight = terrainStub;
+    terrainSize = sizeStub;
+    terrainResolution = resolutionStub;
     nativeStartRoute = startStub;
     nativeBuildRoute = routeStub;
     nativeValidateRoute = validateStub;
@@ -290,14 +297,14 @@ int main() {
     assert(commits == 0 && nativeCalls == 0 && preview.ring.center.x == 10);
     put(controllerMemory.data(), cursorOffset, Point{45,2,20});
     roadTool(controllerMemory.data(), 2, 3);
-    assert(state.radius == 35 && preview.ring.center.x == 45 && commits == 0);
+    assert(state.radius == 40 && preview.ring.center.x == 45 && commits == 0);
     state.wheelSteps = 1;
     roadTool(controllerMemory.data(), 2, 3);
-    assert(state.radius == 37 && preview.ring.radius == 37);
+    assert(state.radius == 42 && preview.ring.radius == 42);
     state.wheelSteps = -1;
     put(controllerMemory.data(), cursorOffset, Point{10,2,20});
     roadTool(controllerMemory.data(), 2, 3);
-    assert(state.radius == 35);
+    assert(state.radius == 40);
     image[mousePressedRva] = image[mouseHeldRva] = 1;
     roadTool(controllerMemory.data(), 2, 3);
     assert(commits == 4 && rebuilds > 0 && state.swallowRelease && nativeCalls == 0);
@@ -371,7 +378,7 @@ int main() {
         assert(state.railway && state.radius == 150 && preview.ring.halfWidth == 1.5f);
         state.wheelSteps = 1;
         railTool(controllerMemory.data(), expectedKind, expectedSurface);
-        assert(state.radius == 155);
+        assert(state.radius == 152);
         state.wheelSteps = -1;
         railTool(controllerMemory.data(), expectedKind, expectedSurface);
         image[mousePressedRva] = image[mouseHeldRva] = 1;
@@ -407,13 +414,55 @@ int main() {
     put(controllerMemory.data(), roadPlannerOffset, manager.data());
     put(controllerMemory.data(), railPlannerOffset, worldMemory.data());
     roadTool(controllerMemory.data(), 1, 0);
-    assert(!state.railway && state.radius == 35 && preview.ring.halfWidth == 3.5f);
+    assert(!state.railway && state.radius == 40 && preview.ring.halfWidth == 3.5f);
     state.wheelSteps = 1;
     roadTool(controllerMemory.data(), 1, 0);
     railTool(controllerMemory.data(), 1, 0);
     assert(state.railway && state.radius == 50);
     roadTool(controllerMemory.data(), 1, 0);
-    assert(!state.railway && state.radius == 37);
+    assert(!state.railway && state.radius == 42);
 
-    std::puts("Rail hook, independent radii, extended geometry, ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
+    // Radius is indexed in fifths of the actual terrain cell, not rounded metres.
+    terrainExtent = 20000;
+    const float g = gridSpacing(worldMemory.data());
+    assert(std::abs(g - 9.765625f) < 0.000001f);
+    for (bool railway : {false, true}) {
+        ToolState tool;
+        tool.radiusTick = railway ? 75 : 20;
+        assert(updateRadius(tool, g, railway, 0));
+        const float first = tool.radius;
+        assert(std::abs(first / g - std::round(first / g)) < 0.00001f);
+        for (int i = 0; i < 5; ++i) assert(updateRadius(tool, g, railway, 1));
+        assert(std::abs(tool.radius - first - g) < 0.00001f);
+        for (int i = 0; i < 5; ++i) assert(updateRadius(tool, g, railway, -1));
+        assert(tool.radius == first);
+        for (int i = 0; i < 1000; ++i) assert(updateRadius(tool, g, railway, 1000));
+        assert(tool.radiusTick % 5 == 0 && tool.radius <= (railway ? 500 : 100));
+        const auto upper = tool.radius;
+        assert(updateRadius(tool, g, railway, -1));
+        assert(std::abs(upper - tool.radius - g / 5) < 0.00002f);
+        assert(updateRadius(tool, g, railway, -10000));
+        assert(tool.radiusTick % 5 == 0 && tool.radius >= (railway ? 50 : 15));
+    }
+    ToolState invalidScale;
+    assert(!updateRadius(invalidScale, 0, false, 1));
+    assert(!updateRadius(invalidScale, NAN, false, 1));
+    assert(!updateRadius(invalidScale, g, false, NAN));
+    Ring labelRing;
+    labelRing.radius = 4 * g; labelRing.gridCell = g;
+    wchar_t label[96]{};
+    diameterLabel(labelRing, label, std::size(label));
+    assert(std::wcsstr(label, L"78.12") && std::wcsstr(label, L"8.0 G"));
+    nativeEndPanelDraw = panelStub; nativeDrawLine = lineStub; printText = textStub;
+    put(image.data(), hudFontPointerRva, manager.data());
+    altHeld = rHeld = true;
+    assert(makeRing({10,2,20}, 4 * g, nullptr, labelRing));
+    publishPreview(labelRing, {10,2,20});
+    endPanelDraw(nullptr);
+    assert(textCalls == 2);
+    endPanelDraw(nullptr);
+    assert(textCalls == 2);
+    terrainExtent = 20480;
+
+    std::puts("Grid fifths, whole-grid endpoints, diameter HUD, rail hook, independent radii, extended geometry, ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
 }

@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -28,6 +29,7 @@ constexpr size_t mouseHeldRva = 0xa54e90;
 constexpr size_t mousePressedRva = 0xa54e91;
 constexpr size_t worldPointerRva = 0x9941f0;
 constexpr size_t debugDrawContextRva = 0x9eacd0;
+constexpr size_t hudFontPointerRva = 0x994208;
 constexpr size_t roadPlannerOffset = 0xf7a0;
 constexpr size_t railPlannerOffset = 0xf908;
 constexpr size_t dragOffset = 0xd2ac;
@@ -84,6 +86,10 @@ using SplitEdge = void (*)(unsigned char*, int, int, unsigned char*);
 using RebuildEdge = void (*)(unsigned char*, unsigned char*, uint8_t, uint8_t, void*);
 using RefreshNode = void (*)(unsigned char*, unsigned char*);
 using DrawLine = void (*)(void*, const Point*, const Point*, uint32_t, void*);
+struct Point2 { float x, y; };
+using TerrainSize = Point2* (*)(void*, Point2*);
+using TerrainResolution = int (*)(void*);
+using PrintText = void (*)(void*, float, float, uint32_t, const wchar_t*, ...);
 using TerrainHeight = float (*)(void*, const Point*);
 using InputAxis = float (*)(void*, char*, int*, float, float);
 using RefreshInput = void (*)(void*, HWND, void*);
@@ -104,6 +110,9 @@ RebuildEdge nativeRebuildEdge = nullptr;
 RefreshNode nativeRefreshNode = nullptr;
 DrawLine nativeDrawLine = nullptr;
 TerrainHeight terrainHeight = nullptr;
+TerrainSize terrainSize = nullptr;
+TerrainResolution terrainResolution = nullptr;
+PrintText printText = nullptr;
 InputAxis nativeInputAxis = nullptr;
 RefreshInput previousRefresh = nullptr;
 InputButton nativeButtonDown = nullptr;
@@ -117,13 +126,15 @@ struct ToolState {
     bool pressHandled = false;
     bool swallowRelease = false;
     float radius = 35.0f;
+    int radiusTick = 20;
+    float gridCell = 0;
     float wheelSteps = 0;
     unsigned char* planner = nullptr;
     ULONGLONG updated = 0;
 };
 thread_local ToolState state;
-thread_local float roadRadius = 35.0f;
-thread_local float railRadius = 150.0f;
+thread_local int roadRadiusTicks = 20;
+thread_local int railRadiusTicks = 75;
 
 struct ActivationBinding {
     unsigned modifiers = 1;
@@ -253,12 +264,37 @@ bool readNode(const unsigned char* planner, size_t field, Point& point) {
     return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
 }
 
+float gridSpacing(void* terrain) {
+    if (!terrainSize || !terrainResolution) return 0;
+    Point2 size{};
+    terrainSize(terrain, &size);
+    const int resolution = terrainResolution(terrain);
+    if (resolution < 2 || !std::isfinite(size.x) || !std::isfinite(size.y) ||
+        size.x <= 0 || std::abs(size.x - size.y) > 0.01f) return 0;
+    const float spacing = size.x / static_cast<float>(resolution);
+    return spacing >= 1 && spacing <= 100 ? spacing : 0;
+}
+
+bool updateRadius(ToolState& tool, float grid, bool railway, float wheel) {
+    if (!std::isfinite(grid) || grid <= 0 || !std::isfinite(wheel)) return false;
+    // Endpoints are whole grid cells; wheel movement is a fifth of a cell.
+    const int low = static_cast<int>(std::ceil((railway ? 50.0 : 15.0) / grid)) * 5;
+    const int high = static_cast<int>(std::floor((railway ? 500.0 : 100.0) / grid)) * 5;
+    if (low > high) return false;
+    const int steps = static_cast<int>(std::clamp(std::round(wheel), -10000.0f, 10000.0f));
+    tool.radiusTick = std::clamp(tool.radiusTick + steps, low, high);
+    tool.gridCell = grid;
+    tool.radius = static_cast<float>(static_cast<double>(tool.radiusTick) * grid / 5.0);
+    return true;
+}
+
 struct Ring {
     std::array<Point, 4 * maxArcSpans> points{};
     size_t spans = 0;
     Point center{};
     float radius = 0;
     float halfWidth = 3.5f;
+    float gridCell = 0;
 };
 
 struct Preview {
@@ -395,19 +431,43 @@ void publishPreview(const Ring& ring, const Point& cursor) {
     ReleaseSRWLockExclusive(&previewLock);
 }
 
+void diameterLabel(const Ring& ring, wchar_t* buffer, size_t count) {
+    if (ring.gridCell > 0)
+        std::swprintf(buffer, count, L"Диаметр: %.2f м  (%.1f G)",
+                      2.0 * ring.radius, 2.0 * ring.radius / ring.gridCell);
+    else
+        std::swprintf(buffer, count, L"Диаметр: %.2f м", 2.0 * ring.radius);
+}
+
+void drawDiameter(const Ring& ring) {
+    if (!printText) return;
+    auto* font = read<void*>(host->exeBase, hudFontPointerRva);
+    if (!font || !host->readablePtr(font, sizeof(void*))) return;
+    wchar_t label[96]{};
+    diameterLabel(ring, label, std::size(label));
+    printText(font, 0.026f, 0.121f, 0xff000000, L"%ls", label);
+    printText(font, 0.025f, 0.120f, 0xffffffff, L"%ls", label);
+}
+
 void endPanelDraw(void* panel) {
-    nativeEndPanelDraw(panel);
-    // DebugDrawLine renders immediately. Draw after the UI batch is flushed,
-    // rather than during construction updates that precede the world render.
-    if (!activationDown()) return;
     Preview snapshot;
-    AcquireSRWLockShared(&previewLock);
-    snapshot = preview;
-    ReleaseSRWLockShared(&previewLock);
+    bool render = false;
     static thread_local uint64_t renderedSerial = 0;
-    if (!snapshot.serial || snapshot.serial == renderedSerial || GetTickCount64() - snapshot.updated > 150) return;
-    renderedSerial = snapshot.serial;
-    drawRing(snapshot.ring, snapshot.cursor);
+    if (activationDown()) {
+        AcquireSRWLockShared(&previewLock);
+        snapshot = preview;
+        ReleaseSRWLockShared(&previewLock);
+        render = snapshot.serial && snapshot.serial != renderedSerial &&
+                 GetTickCount64() - snapshot.updated <= 150;
+    }
+    if (render) {
+        renderedSerial = snapshot.serial;
+        // Queue the label while the game's UI batch is still open.
+        drawDiameter(snapshot.ring);
+    }
+    nativeEndPanelDraw(panel);
+    // World-space debug lines render immediately after the UI flush.
+    if (render) drawRing(snapshot.ring, snapshot.cursor);
 }
 
 bool prepareArc(Object planner, const Ring& ring, size_t arc, int kind, int surface,
@@ -742,10 +802,10 @@ void networkTool(Object controller, int kind, int surface, bool railway) {
     }
     if (state.planner != planner || state.railway != railway || now - state.updated > 500) {
         const bool captured = state.swallowRelease;
-        if (state.planner) (state.railway ? railRadius : roadRadius) = state.radius;
-        const float radius = railway ? railRadius : roadRadius;
+        if (state.planner) (state.railway ? railRadiusTicks : roadRadiusTicks) = state.radiusTick;
+        const int radiusTick = railway ? railRadiusTicks : roadRadiusTicks;
         state = {};
-        state.radius = radius;
+        state.radiusTick = radiusTick;
         state.planner = planner;
         state.swallowRelease = captured;
     }
@@ -760,8 +820,7 @@ void networkTool(Object controller, int kind, int surface, bool railway) {
         return;
     }
     if (!held && !pressed) state.swallowRelease = false;
-    if (state.wheelSteps) state.radius = std::clamp(state.radius + state.wheelSteps * (railway ? 5.0f : 2.0f),
-                                                    railway ? 50.0f : 15.0f, railway ? 500.0f : 100.0f);
+    const float wheel = state.wheelSteps;
     state.wheelSteps = 0;
     const bool place = pressed && !state.pressHandled && !state.swallowRelease;
     state.pressHandled = pressed;
@@ -771,10 +830,12 @@ void networkTool(Object controller, int kind, int surface, bool railway) {
     if (!world || !host->readablePtr(world + terrainOffset, sizeof(void*))) return;
     auto* terrain = read<void*>(world, terrainOffset);
     if (!terrain || !host->readablePtr(terrain, sizeof(void*))) return;
+    if (!updateRadius(state, gridSpacing(terrain), railway, wheel)) return;
     const auto center = read<Point>(controller, cursorOffset);
     Ring ring;
     if (!makeRing(center, state.radius, terrain, ring)) return;
     ring.halfWidth = railway ? 1.5f : 3.5f;
+    ring.gridCell = state.gridCell;
     publishPreview(ring, center);
     if (place) {
         host->log("[Roundabout Arc] Requested %s ring: kind %d, surface %d, radius %.0f m.",
@@ -816,6 +877,16 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
                                   "?CollisionTerrainHeightOverPoint@C3D_TERRAIN@@QEAAMVC3DVECTOR3@@@Z");
     if (!height || !*height) return 1;
     terrainHeight = reinterpret_cast<TerrainHeight>(*height);
+    auto** size = api->findIatSlot(api->exeModule, "C3DDLL64.dll",
+                                 "?GetTerrainSize@C3D_TERRAIN@@QEAA?AVC3DVECTOR2@@XZ");
+    auto** resolution = api->findIatSlot(api->exeModule, "C3DDLL64.dll",
+                                       "?GetHeightmapSizeX@C3D_TERRAIN@@QEAAHXZ");
+    if (!size || !*size || !resolution || !*resolution) return 1;
+    terrainSize = reinterpret_cast<TerrainSize>(*size);
+    terrainResolution = reinterpret_cast<TerrainResolution>(*resolution);
+    auto** text = api->findIatSlot(api->exeModule, "C3DDLL64.dll",
+                                 "?PrintLeftUnicode@C3D_FONT@@QEAAXMMKPEB_WZZ");
+    if (text) printText = reinterpret_cast<PrintText>(*text);
     auto** draw = api->findIatSlot(api->exeModule, "C3DDLL64.dll",
         "?DebugDrawLine@C3D_MIDDLEPOINT@@QEAAXVC3DVECTOR3@@0KPEAVC3DMATRIX@@@Z");
     if (draw) nativeDrawLine = reinterpret_cast<DrawLine>(*draw);
@@ -830,7 +901,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         }
     }
     info->name = "Roundabout Arc";
-    info->version = "0.4.0-railway-prototype";
+    info->version = "0.4.1-grid-prototype";
     return 0;
 }
 
