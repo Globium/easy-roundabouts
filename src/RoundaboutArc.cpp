@@ -440,9 +440,20 @@ void diameterLabel(const Ring& ring, wchar_t* buffer, size_t count) {
 }
 
 void drawDiameter(const Ring& ring) {
-    if (!printText) return;
+    static thread_local bool logged = false;
+    if (!printText) {
+        if (!logged) host->log("[Roundabout Arc] Diameter HUD unavailable: font import missing.");
+        logged = true;
+        return;
+    }
     auto* font = read<void*>(host->exeBase, hudFontPointerRva);
-    if (!font || !host->readablePtr(font, sizeof(void*))) return;
+    if (!font || !host->readablePtr(font, sizeof(void*))) {
+        if (!logged) host->log("[Roundabout Arc] Diameter HUD waiting for a readable game font.");
+        logged = true;
+        return;
+    }
+    if (!logged) host->log("[Roundabout Arc] Drawing diameter HUD after panel flush.");
+    logged = true;
     wchar_t label[96]{};
     diameterLabel(ring, label, std::size(label));
     printText(font, 0.026f, 0.121f, 0xff000000, L"%ls", label);
@@ -460,14 +471,14 @@ void endPanelDraw(void* panel) {
         render = snapshot.serial && snapshot.serial != renderedSerial &&
                  GetTickCount64() - snapshot.updated <= 150;
     }
+    nativeEndPanelDraw(panel);
     if (render) {
         renderedSerial = snapshot.serial;
-        // Queue the label while the game's UI batch is still open.
+        drawRing(snapshot.ring, snapshot.cursor);
+        // C3D_FONT::PrintLeftUnicode owns its own Begin/End draw calls.
+        // Render it after the panel flush, so queued UI cannot cover it.
         drawDiameter(snapshot.ring);
     }
-    nativeEndPanelDraw(panel);
-    // World-space debug lines render immediately after the UI flush.
-    if (render) drawRing(snapshot.ring, snapshot.cursor);
 }
 
 bool prepareArc(Object planner, const Ring& ring, size_t arc, int kind, int surface,
@@ -901,7 +912,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         }
     }
     info->name = "Roundabout Arc";
-    info->version = "0.4.1-grid-prototype";
+    info->version = "0.4.2-hud-prototype";
     return 0;
 }
 

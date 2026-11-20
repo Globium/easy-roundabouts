@@ -27,6 +27,7 @@ bool altHeld, rHeld, ctrlHeld, shiftHeld, f6Held;
 size_t buttonCalls, panelCalls, lineCalls, textCalls;
 float terrainExtent = 20480;
 std::wstring lastLabel;
+size_t panelsAtText, linesAtText;
 
 template <class T> void put(Object object, size_t offset, T value) {
     std::memcpy(object + offset, &value, sizeof(value));
@@ -142,7 +143,9 @@ int readableStub(const void* ptr, size_t) { return ptr != nullptr; }
 float terrainStub(void*, const Point*) { return 2.0f; }
 Point2* sizeStub(void*, Point2* result) { *result = {terrainExtent, terrainExtent}; return result; }
 int resolutionStub(void*) { return 2048; }
-void textStub(void*, float, float, uint32_t, const wchar_t*, ...) { ++textCalls; }
+void textStub(void*, float, float, uint32_t, const wchar_t*, ...) {
+    ++textCalls; panelsAtText = panelCalls; linesAtText = lineCalls;
+}
 
 void setup() {
     active.clear();
@@ -458,8 +461,9 @@ int main() {
     altHeld = rHeld = true;
     assert(makeRing({10,2,20}, 4 * g, nullptr, labelRing));
     publishPreview(labelRing, {10,2,20});
+    const auto previousPanels = panelCalls, previousLines = lineCalls;
     endPanelDraw(nullptr);
-    assert(textCalls == 2);
+    assert(textCalls == 2 && panelsAtText == previousPanels + 1 && linesAtText > previousLines);
     endPanelDraw(nullptr);
     assert(textCalls == 2);
     terrainExtent = 20480;
