@@ -28,8 +28,12 @@ size_t buttonCalls, panelCalls, lineCalls, labelCalls;
 float terrainExtent = 20480;
 size_t panelsAtLabel;
 std::vector<Point> glyphPoints;
-Matrix cameraMatrix{};
-size_t cameraReads, billboardReads;
+Point viewPosition{}, viewLookAt{}, viewUpHint{};
+size_t cameraReads, vectorReads;
+std::array<std::array<unsigned char,0x2330>,2> mockBuildingTypes;
+std::array<std::array<unsigned char,0x118>,4> mockFragments;
+unsigned mockTypeCount;
+std::array<int,2> mockFragmentCounts;
 
 template <class T> void put(Object object, size_t offset, T value) {
     std::memcpy(object + offset, &value, sizeof(value));
@@ -137,7 +141,13 @@ void rebuildStub(Object, Object edge, uint8_t, uint8_t, void*) {
 }
 void refreshStub(Object, Object) {}
 void* cameraStub(void*) { ++cameraReads; return manager.data(); }
-Matrix* billboardStub(void*, Matrix* output) { ++billboardReads; *output = cameraMatrix; return output; }
+Point* cameraPositionStub(void*, Point* output) { ++vectorReads; *output = viewPosition; return output; }
+Point* cameraLookAtStub(void*, Point* output) { ++vectorReads; *output = viewLookAt; return output; }
+Point* cameraUpStub(void*, Point* output) { ++vectorReads; *output = viewUpHint; return output; }
+unsigned typesStub(void*) { return mockTypeCount; }
+int fragmentsStub(void*, int type) { return mockFragmentCounts.at(type); }
+Object typeStub(void*, int type) { return mockBuildingTypes.at(type).data(); }
+Object fragmentStub(void*, int, int i) { return mockFragments.at(i).data(); }
 void nativeToolStub(Object, int, int) { ++nativeCalls; }
 bool buttonStub(void*, char*) { ++buttonCalls; return true; }
 void panelStub(void*) { ++panelCalls; }
@@ -167,10 +177,12 @@ void setup() {
     mergeAll = false;
     splits = rebuilds = nativeCalls = 0;
     state = {};
+    mockTypeCount = 0; mockFragmentCounts = {}; mockBuildingTypes = {}; mockFragments = {};
     state.radius = 35;
     roadRadiusTicks = 20; railRadiusTicks = 75;
     put(image.data(), worldPointerRva, worldMemory.data());
     put(worldMemory.data(), terrainOffset, worldMemory.data());
+    put(worldMemory.data(), 0xff8, worldMemory.data());
     put(nodes[0].data(), 4, Point{-800, 2, -800});
     put(nodes[1].data(), 4, Point{-700, 2, -800});
     put(pieces[0].data(), edgeStartOffset, nodes[0].data());
@@ -191,6 +203,8 @@ int main() {
     terrainHeight = terrainStub;
     terrainSize = sizeStub;
     terrainResolution = resolutionStub;
+    buildingTypeCount = typesStub; buildingFragmentCount = fragmentsStub;
+    buildingType = typeStub; buildingFragment = fragmentStub;
     nativeStartRoute = startStub;
     nativeBuildRoute = routeStub;
     nativeValidateRoute = validateStub;
@@ -483,18 +497,24 @@ int main() {
     terrainExtent = 20480;
 
     // The same glyph must have identical screen-plane coordinates at every yaw and pitch.
-    renderCamera = cameraStub; billboardMatrix = billboardStub;
+    renderCamera = cameraStub; cameraPosition = cameraPositionStub;
+    cameraLookAt = cameraLookAtStub; cameraUp = cameraUpStub;
     const Point labelAnchor{10, 2.8f, 20};
     std::vector<Point> reference;
-    for (float pitch : {0.0f, 0.6f, 1.57079632679f}) {
+    for (float pitch : {0.0f, 0.6f, 1.5f}) {
         for (float yaw : {0.0f, 1.57079632679f, 3.14159265359f, 4.71238898038f}) {
-            cameraMatrix = {};
-            cameraMatrix.m[0] = std::cos(yaw); cameraMatrix.m[2] = std::sin(yaw);
-            cameraMatrix.m[4] = -std::sin(yaw)*std::sin(pitch);
-            cameraMatrix.m[5] = std::cos(pitch);
-            cameraMatrix.m[6] = std::cos(yaw)*std::sin(pitch);
+            const Point expectedRight{std::cos(yaw), 0, std::sin(yaw)};
+            const Point expectedUp{-std::sin(yaw)*std::sin(pitch), std::cos(pitch), std::cos(yaw)*std::sin(pitch)};
+            viewLookAt = {10,2,20};
+            // Independent physical camera positions, not a synthetic billboard matrix.
+            viewPosition = {viewLookAt.x + 100*std::sin(yaw)*std::cos(pitch),
+                            viewLookAt.y + 100*std::sin(pitch),
+                            viewLookAt.z - 100*std::cos(yaw)*std::cos(pitch)};
+            viewUpHint = {0,1,0};
             LabelBasis basis;
-            assert(billboardBasis(cameraMatrix, basis));
+            assert(cameraBasis(viewPosition, viewLookAt, viewUpHint, basis));
+            assert(samePoint(basis.right, expectedRight, 0.00001f));
+            assert(samePoint(basis.up, expectedUp, 0.00001f));
             glyphPoints.clear();
             drawDiameter(labelRing);
             assert(glyphPoints.size() == 14);
@@ -514,14 +534,46 @@ int main() {
                 assert(samePoint(reference[i], projected[i], 0.0001f));
         }
     }
-    assert(cameraReads == 12 && billboardReads == 12);
-    Matrix invalidMatrix{};
+    assert(cameraReads == 12 && vectorReads == 36);
     LabelBasis basis;
-    assert(!billboardBasis(invalidMatrix, basis));
-    invalidMatrix.m[0] = 1; invalidMatrix.m[4] = 1;
-    assert(!billboardBasis(invalidMatrix, basis));
-    invalidMatrix.m[4] = 0; invalidMatrix.m[5] = NAN;
-    assert(!billboardBasis(invalidMatrix, basis));
+    assert(!cameraBasis({0,0,0}, {0,0,0}, {0,1,0}, basis));
+    assert(!cameraBasis({0,0,0}, {0,1,0}, {0,1,0}, basis));
+    assert(!cameraBasis({NAN,0,0}, {0,0,1}, {0,1,0}, basis));
 
-    std::puts("Camera-facing glyphs across yaw/pitch, grid fifths, whole-grid endpoints, diameter line glyphs, rail hook, independent radii, extended geometry, ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
+    // Building checks run before any route commits, for every extant fragment.
+    expectedKind = 2; expectedSurface = 3;
+    setup();
+    assert(makeRing({10,2,20}, 35, nullptr, ring));
+    const auto buildingBox = [&](Point low, Point high) {
+        mockTypeCount = 1; mockFragmentCounts[0] = 1;
+        put(mockFragments[0].data(), 0x20, low); put(mockFragments[0].data(), 0x2c, high);
+    };
+    buildingBox({44,0,18}, {46,20,22});
+    assert(!placeRing(manager.data(), ring, center, 2, 3));
+    assert(commits == 0 && removes == 0 && active.size() == 1);
+    setup(); buildingBox({9,0,19}, {11,20,21});
+    assert(placeRing(manager.data(), ring, center, 2, 3) && commits == 4);
+    setup(); buildingBox({100,0,100}, {120,20,120});
+    assert(clearOfBuildings(ring));
+    setup(); buildingBox({44.999f,0,20.3f}, {45.001f,20,20.5f});
+    assert(!clearOfBuildings(ring)); // thin obstacle between route samples
+    setup(); buildingBox({48,0,19.9f}, {48.1f,20,20.1f});
+    assert(!clearOfBuildings(ring)); // clips the road width, not its centerline
+    ring.halfWidth = 1.5f;
+    assert(clearOfBuildings(ring));
+    ring.halfWidth = 3.5f;
+    setup(); buildingBox({44,0,18}, {46,20,22});
+    mockFragments[0][0x54] = 1;
+    assert(clearOfBuildings(ring)); // removed instance
+    mockFragments[0][0x54] = 0; mockBuildingTypes[0][0x2324] = 1;
+    assert(clearOfBuildings(ring)); // native non-collidable type
+    mockBuildingTypes[0][0x2324] = 0; mockFragmentCounts[0] = -1;
+    assert(!clearOfBuildings(ring));
+    setup(); buildingBox({46,0,18}, {44,20,22});
+    assert(!clearOfBuildings(ring)); // corrupt bounds fail closed
+    setup(); buildingFragment = nullptr;
+    assert(!placeRing(manager.data(), ring, center, 2, 3) && commits == 0);
+    buildingFragment = fragmentStub;
+
+    std::puts("Building footprint rejection before placement, physical-camera orientation, grid fifths, whole-grid endpoints, diameter line glyphs, rail hook, independent radii, extended geometry, ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
 }

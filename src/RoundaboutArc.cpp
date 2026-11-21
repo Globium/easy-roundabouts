@@ -69,7 +69,6 @@ constexpr unsigned char rebuildEdgeBytes[] = {0x40, 0x55, 0x53, 0x56, 0x57, 0x48
 constexpr unsigned char refreshNodeBytes[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x48, 0x08, 0x55, 0x41, 0x55};
 
 struct Point { float x, y, z; };
-struct Matrix { float m[16]; };
 struct LabelBasis { Point right{1,0,0}; Point up{0,0,1}; };
 struct Sample { Point position, tangent; };
 static_assert(sizeof(Sample) == 24);
@@ -87,7 +86,11 @@ using SplitEdge = void (*)(unsigned char*, int, int, unsigned char*);
 using RebuildEdge = void (*)(unsigned char*, unsigned char*, uint8_t, uint8_t, void*);
 using RefreshNode = void (*)(unsigned char*, unsigned char*);
 using RenderCamera = void* (*)(void*);
-using BillboardMatrix = Matrix* (*)(void*, Matrix*);
+using CameraVector = Point* (*)(void*, Point*);
+using BuildingTypeCount = unsigned (*)(void*);
+using BuildingFragmentCount = int (*)(void*, int);
+using BuildingType = unsigned char* (*)(void*, int);
+using BuildingFragment = unsigned char* (*)(void*, int, int);
 using DrawLine = void (*)(void*, const Point*, const Point*, uint32_t, void*);
 struct Point2 { float x, y; };
 using TerrainSize = Point2* (*)(void*, Point2*);
@@ -112,7 +115,13 @@ RebuildEdge nativeRebuildEdge = nullptr;
 RefreshNode nativeRefreshNode = nullptr;
 DrawLine nativeDrawLine = nullptr;
 RenderCamera renderCamera = nullptr;
-BillboardMatrix billboardMatrix = nullptr;
+CameraVector cameraPosition = nullptr;
+CameraVector cameraLookAt = nullptr;
+CameraVector cameraUp = nullptr;
+BuildingTypeCount buildingTypeCount = nullptr;
+BuildingFragmentCount buildingFragmentCount = nullptr;
+BuildingType buildingType = nullptr;
+BuildingFragment buildingFragment = nullptr;
 TerrainHeight terrainHeight = nullptr;
 TerrainSize terrainSize = nullptr;
 TerrainResolution terrainResolution = nullptr;
@@ -385,6 +394,54 @@ bool clearOfExistingRoads(const EdgeList& edges, const Point& center, float radi
     return true;
 }
 
+bool boxCrossesRing(const Point& low, const Point& high, const Ring& ring) {
+    const double nearX = std::max({double(low.x-ring.center.x), 0.0, double(ring.center.x-high.x)});
+    const double nearZ = std::max({double(low.z-ring.center.z), 0.0, double(ring.center.z-high.z)});
+    const double farX = std::max(std::abs(double(low.x)-ring.center.x), std::abs(double(high.x)-ring.center.x));
+    const double farZ = std::max(std::abs(double(low.z)-ring.center.z), std::abs(double(high.z)-ring.center.z));
+    // Include the road/track half-width and a margin for native endpoint tolerances.
+    const double outer = ring.radius + ring.halfWidth + 1.0;
+    const double inner = std::max(0.0, double(ring.radius-ring.halfWidth-1.0f));
+    return nearX*nearX + nearZ*nearZ <= outer*outer && farX*farX + farZ*farZ >= inner*inner;
+}
+
+bool clearOfBuildings(const Ring& ring) {
+    if (!buildingTypeCount || !buildingFragmentCount || !buildingType || !buildingFragment) {
+        host->log("[Roundabout Arc] Ring rejected: building collision API unavailable.");
+        return false;
+    }
+    const auto* world = read<const unsigned char*>(host->exeBase, worldPointerRva);
+    if (!world || !host->readablePtr(world + 0xff8, sizeof(void*))) return false;
+    auto* buildings = read<void*>(world, 0xff8);
+    if (!buildings || !host->readablePtr(buildings, sizeof(void*))) return false;
+    const unsigned types = buildingTypeCount(buildings);
+    if (types > 65536) return false;
+    size_t visited = 0;
+    for (unsigned type = 0; type < types; ++type) {
+        auto* definition = buildingType(buildings, static_cast<int>(type));
+        if (!definition || !host->readablePtr(definition, 0x2325)) return false;
+        // This is the same non-collidable-type flag used by Collision2DBBox.
+        if (definition[0x2324]) continue;
+        const int count = buildingFragmentCount(buildings, static_cast<int>(type));
+        if (count < 0 || visited + static_cast<size_t>(count) > 4'000'000) return false;
+        visited += static_cast<size_t>(count);
+        for (int i = 0; i < count; ++i) {
+            auto* fragment = buildingFragment(buildings, static_cast<int>(type), i);
+            if (!fragment || !host->readablePtr(fragment, 0x55)) return false;
+            if (fragment[0x54] == 1) continue; // deleted instance, as in the native query
+            const auto low = read<Point>(fragment, 0x20);
+            const auto high = read<Point>(fragment, 0x2c);
+            if (!std::isfinite(low.x) || !std::isfinite(low.z) || !std::isfinite(high.x) ||
+                !std::isfinite(high.z) || low.x > high.x || low.z > high.z) return false;
+            if (boxCrossesRing(low, high, ring)) {
+                host->log("[Roundabout Arc] Ring rejected: building footprint intersects circumference (type %u, instance %d).", type, i);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void drawRing(const Ring& ring, const Point& cursor) {
     if (!nativeDrawLine) return;
     void* context = host->exeBase + debugDrawContextRva;
@@ -441,29 +498,38 @@ void diameterLabel(const Ring& ring, wchar_t* buffer, size_t count) {
     std::swprintf(buffer, count, whole ? L"%.0f" : L"%.1f", cells);
 }
 
-bool billboardBasis(const Matrix& matrix, LabelBasis& basis) {
-    Point right{matrix.m[0], matrix.m[1], matrix.m[2]};
-    Point up{matrix.m[4], matrix.m[5], matrix.m[6]};
+bool cameraBasis(const Point& position, const Point& lookAt, const Point& upHint, LabelBasis& basis) {
     const auto normalize = [](Point& p) {
         const double length = std::sqrt(double(p.x)*p.x + double(p.y)*p.y + double(p.z)*p.z);
         if (!std::isfinite(length) || length < 0.001) return false;
         p.x /= length; p.y /= length; p.z /= length;
         return true;
     };
-    if (!normalize(right) || !normalize(up) ||
-        std::abs(right.x*up.x + right.y*up.y + right.z*up.z) > 0.01f) return false;
+    const auto cross = [](const Point& a, const Point& b) {
+        return Point{a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x};
+    };
+    Point forward{lookAt.x-position.x, lookAt.y-position.y, lookAt.z-position.z};
+    Point up = upHint;
+    if (!normalize(forward) || !normalize(up)) return false;
+    // The renderer uses a left-handed view: screen right = up cross forward.
+    Point right = cross(up, forward);
+    if (!normalize(right)) return false;
+    up = cross(forward, right);
+    if (!normalize(up)) return false;
     basis = {right, up};
     return true;
 }
 
 LabelBasis labelCameraBasis() {
     LabelBasis basis;
-    if (!renderCamera || !billboardMatrix) return basis;
+    if (!renderCamera || !cameraPosition || !cameraLookAt || !cameraUp) return basis;
     auto* camera = renderCamera(host->exeBase + debugDrawContextRva);
     if (!camera || !host->readablePtr(camera, sizeof(void*))) return basis;
-    alignas(16) Matrix matrix{};
-    billboardMatrix(camera, &matrix);
-    billboardBasis(matrix, basis);
+    alignas(16) Point position{}, lookAt{}, up{};
+    cameraPosition(camera, &position);
+    cameraLookAt(camera, &lookAt);
+    cameraUp(camera, &up);
+    cameraBasis(position, lookAt, up, basis);
     return basis;
 }
 
@@ -762,6 +828,7 @@ bool placeRing(Object planner, const Ring& ring, const Point& center, int kind, 
         host->log("[Roundabout Arc] Ring rejected: existing road near circumference.");
         return false;
     }
+    if (!clearOfBuildings(ring)) return false;
     Baseline baseline;
     for (auto it = initial.begin; it != initial.end; ++it) baseline.insert(*it);
     clearHover();
@@ -955,8 +1022,20 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         const auto engine = reinterpret_cast<HMODULE>(api->engineModule);
         renderCamera = reinterpret_cast<RenderCamera>(reinterpret_cast<void*>(GetProcAddress(engine,
             "?RenderingGetCamera@C3D_MIDDLEPOINT@@QEAAPEAVC3D_CAMERA@@XZ")));
-        billboardMatrix = reinterpret_cast<BillboardMatrix>(reinterpret_cast<void*>(GetProcAddress(engine,
-            "?GetBillBoardMatrix@C3D_CAMERA@@QEAA?AVC3DMATRIX@@XZ")));
+        cameraPosition = reinterpret_cast<CameraVector>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?ViewGetPosition@C3D_CAMERA@@QEAA?AVC3DVECTOR3@@XZ")));
+        cameraLookAt = reinterpret_cast<CameraVector>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?ViewGetLookAt@C3D_CAMERA@@QEAA?AVC3DVECTOR3@@XZ")));
+        cameraUp = reinterpret_cast<CameraVector>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?ViewGetUpVector@C3D_CAMERA@@QEAA?AVC3DVECTOR3@@XZ")));
+        buildingTypeCount = reinterpret_cast<BuildingTypeCount>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?EditorGetNumTypes@C3D_BUILDING@@QEAAIXZ")));
+        buildingFragmentCount = reinterpret_cast<BuildingFragmentCount>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?GetTypeNumFragments@C3D_BUILDING@@QEAAHH@Z")));
+        buildingType = reinterpret_cast<BuildingType>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?GetType@C3D_BUILDING@@QEAAPEAUTYPE@1@H@Z")));
+        buildingFragment = reinterpret_cast<BuildingFragment>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?GetFragment@C3D_BUILDING@@QEAAPEAUFRAGMENT@1@HH@Z")));
     }
     host = api;
     if (api->configString) {
@@ -969,7 +1048,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         }
     }
     info->name = "Roundabout Arc";
-    info->version = "0.4.5-billboard-prototype";
+    info->version = "0.4.6-collision-prototype";
     return 0;
 }
 
@@ -1018,8 +1097,10 @@ extern "C" __declspec(dllexport) int TsmPluginStart() {
     if (host->patchIat(host->exeModule, "C3DDLL64.dll", "?EndDraw@C3D_PANEL2D@@QEAAXXZ",
             reinterpret_cast<void*>(&endPanelDraw), &endDraw, "RoundaboutArc.PreviewRender"))
         nativeEndPanelDraw = reinterpret_cast<EndPanelDraw>(endDraw);
+    host->log("[Roundabout Arc] Building footprint guard %s.",
+              buildingTypeCount && buildingFragmentCount && buildingType && buildingFragment ? "enabled" : "unavailable; placement will be rejected");
     host->log("[Roundabout Arc] Camera-facing diameter %s.",
-              renderCamera && billboardMatrix ? "enabled" : "unavailable; using ground-plane fallback");
+              renderCamera && cameraPosition && cameraLookAt && cameraUp ? "enabled" : "unavailable; using ground-plane fallback");
     host->log("[Roundabout Arc] Camera interception %s; render-stage preview %s.",
               nativeButtonDown ? "installed" : "unavailable", nativeEndPanelDraw ? "installed" : "unavailable");
     host->log("[Roundabout Arc] Ready. Hold %s, wheel sets radius, click LMB places ring at cursor. Wheel %s, outline %s.",
