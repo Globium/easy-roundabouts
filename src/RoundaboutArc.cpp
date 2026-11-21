@@ -69,6 +69,8 @@ constexpr unsigned char rebuildEdgeBytes[] = {0x40, 0x55, 0x53, 0x56, 0x57, 0x48
 constexpr unsigned char refreshNodeBytes[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x48, 0x08, 0x55, 0x41, 0x55};
 
 struct Point { float x, y, z; };
+struct Matrix { float m[16]; };
+struct LabelBasis { Point right{1,0,0}; Point up{0,0,1}; };
 struct Sample { Point position, tangent; };
 static_assert(sizeof(Sample) == 24);
 struct SampleList { const Sample* begin; const Sample* end; const Sample* capacity; };
@@ -84,6 +86,8 @@ using RemoveEdge = void (*)(unsigned char*, unsigned char*, uint8_t, int, uint8_
 using SplitEdge = void (*)(unsigned char*, int, int, unsigned char*);
 using RebuildEdge = void (*)(unsigned char*, unsigned char*, uint8_t, uint8_t, void*);
 using RefreshNode = void (*)(unsigned char*, unsigned char*);
+using RenderCamera = void* (*)(void*);
+using BillboardMatrix = Matrix* (*)(void*, Matrix*);
 using DrawLine = void (*)(void*, const Point*, const Point*, uint32_t, void*);
 struct Point2 { float x, y; };
 using TerrainSize = Point2* (*)(void*, Point2*);
@@ -107,6 +111,8 @@ SplitEdge nativeSplitEdge = nullptr;
 RebuildEdge nativeRebuildEdge = nullptr;
 RefreshNode nativeRefreshNode = nullptr;
 DrawLine nativeDrawLine = nullptr;
+RenderCamera renderCamera = nullptr;
+BillboardMatrix billboardMatrix = nullptr;
 TerrainHeight terrainHeight = nullptr;
 TerrainSize terrainSize = nullptr;
 TerrainResolution terrainResolution = nullptr;
@@ -435,24 +441,58 @@ void diameterLabel(const Ring& ring, wchar_t* buffer, size_t count) {
     std::swprintf(buffer, count, whole ? L"%.0f" : L"%.1f", cells);
 }
 
+bool billboardBasis(const Matrix& matrix, LabelBasis& basis) {
+    Point right{matrix.m[0], matrix.m[1], matrix.m[2]};
+    Point up{matrix.m[4], matrix.m[5], matrix.m[6]};
+    const auto normalize = [](Point& p) {
+        const double length = std::sqrt(double(p.x)*p.x + double(p.y)*p.y + double(p.z)*p.z);
+        if (!std::isfinite(length) || length < 0.001) return false;
+        p.x /= length; p.y /= length; p.z /= length;
+        return true;
+    };
+    if (!normalize(right) || !normalize(up) ||
+        std::abs(right.x*up.x + right.y*up.y + right.z*up.z) > 0.01f) return false;
+    basis = {right, up};
+    return true;
+}
+
+LabelBasis labelCameraBasis() {
+    LabelBasis basis;
+    if (!renderCamera || !billboardMatrix) return basis;
+    auto* camera = renderCamera(host->exeBase + debugDrawContextRva);
+    if (!camera || !host->readablePtr(camera, sizeof(void*))) return basis;
+    alignas(16) Matrix matrix{};
+    billboardMatrix(camera, &matrix);
+    billboardBasis(matrix, basis);
+    return basis;
+}
+
+Point labelPoint(const Point& anchor, const LabelBasis& basis, float x, float y) {
+    return {anchor.x + basis.right.x*x + basis.up.x*y,
+            anchor.y + basis.right.y*x + basis.up.y*y,
+            anchor.z + basis.right.z*x + basis.up.z*y};
+}
+
 void drawDiameter(const Ring& ring) {
     if (!nativeDrawLine || !(ring.gridCell > 0)) return;
     const auto* world = read<const unsigned char*>(host->exeBase, worldPointerRva);
     if (!world || !host->readablePtr(world + terrainOffset, sizeof(void*))) return;
     auto* terrain = read<void*>(world, terrainOffset);
     if (!terrain) return;
-    // Use the same proven world-space renderer as the ring outline.
+    // Keep the glyph plane aligned with the camera, independently of terrain and compass heading.
+    const LabelBasis basis = labelCameraBasis();
+    Point anchor = ring.center;
+    if (!ground(anchor, terrain)) return;
+    anchor.y += 0.8f;
     const float height = std::clamp(ring.radius * 0.08f, 2.0f, 10.0f);
     const auto line = [&](float x1, float y1, float x2, float y2, float origin, float baseline) {
-        alignas(16) Point a{origin + x1 * height, ring.center.y, baseline + y1 * height};
-        alignas(16) Point b{origin + x2 * height, ring.center.y, baseline + y2 * height};
-        if (!ground(a, terrain) || !ground(b, terrain)) return;
-        a.y += 0.8f; b.y += 0.8f;
+        alignas(16) Point a = labelPoint(anchor, basis, origin + x1 * height, baseline + y1 * height);
+        alignas(16) Point b = labelPoint(anchor, basis, origin + x2 * height, baseline + y2 * height);
         nativeDrawLine(host->exeBase + debugDrawContextRva, &a, &b, 0xffffff40, nullptr);
     };
     const auto text = [&](const wchar_t* value, float baseline) {
         const size_t length = std::wcslen(value);
-        float x = ring.center.x - (static_cast<float>(length) * 0.8f - 0.2f) * height / 2;
+        float x = -(static_cast<float>(length) * 0.8f - 0.2f) * height / 2;
         constexpr float segments[7][4] = {
             {0,1,0.6f,1}, {0.6f,1,0.6f,0.5f}, {0.6f,0.5f,0.6f,0},
             {0,0,0.6f,0}, {0,0.5f,0,0}, {0,1,0,0.5f}, {0,0.5f,0.6f,0.5f}
@@ -471,7 +511,7 @@ void drawDiameter(const Ring& ring) {
     };
     wchar_t label[96]{};
     diameterLabel(ring, label, std::size(label));
-    text(label, ring.center.z + height * 1.5f);
+    text(label, height * 1.5f);
 }
 
 void endPanelDraw(void* panel) {
@@ -911,6 +951,13 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
     auto** draw = api->findIatSlot(api->exeModule, "C3DDLL64.dll",
         "?DebugDrawLine@C3D_MIDDLEPOINT@@QEAAXVC3DVECTOR3@@0KPEAVC3DMATRIX@@@Z");
     if (draw) nativeDrawLine = reinterpret_cast<DrawLine>(*draw);
+    if (api->engineModule) {
+        const auto engine = reinterpret_cast<HMODULE>(api->engineModule);
+        renderCamera = reinterpret_cast<RenderCamera>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?RenderingGetCamera@C3D_MIDDLEPOINT@@QEAAPEAVC3D_CAMERA@@XZ")));
+        billboardMatrix = reinterpret_cast<BillboardMatrix>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?GetBillBoardMatrix@C3D_CAMERA@@QEAA?AVC3DMATRIX@@XZ")));
+    }
     host = api;
     if (api->configString) {
         api->configString("plugins\\RoundaboutArc.ini", "controls", "activation", activationText,
@@ -922,7 +969,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         }
     }
     info->name = "Roundabout Arc";
-    info->version = "0.4.4-label-prototype";
+    info->version = "0.4.5-billboard-prototype";
     return 0;
 }
 
@@ -971,6 +1018,8 @@ extern "C" __declspec(dllexport) int TsmPluginStart() {
     if (host->patchIat(host->exeModule, "C3DDLL64.dll", "?EndDraw@C3D_PANEL2D@@QEAAXXZ",
             reinterpret_cast<void*>(&endPanelDraw), &endDraw, "RoundaboutArc.PreviewRender"))
         nativeEndPanelDraw = reinterpret_cast<EndPanelDraw>(endDraw);
+    host->log("[Roundabout Arc] Camera-facing diameter %s.",
+              renderCamera && billboardMatrix ? "enabled" : "unavailable; using ground-plane fallback");
     host->log("[Roundabout Arc] Camera interception %s; render-stage preview %s.",
               nativeButtonDown ? "installed" : "unavailable", nativeEndPanelDraw ? "installed" : "unavailable");
     host->log("[Roundabout Arc] Ready. Hold %s, wheel sets radius, click LMB places ring at cursor. Wheel %s, outline %s.",

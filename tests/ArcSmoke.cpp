@@ -27,6 +27,9 @@ bool altHeld, rHeld, ctrlHeld, shiftHeld, f6Held;
 size_t buttonCalls, panelCalls, lineCalls, labelCalls;
 float terrainExtent = 20480;
 size_t panelsAtLabel;
+std::vector<Point> glyphPoints;
+Matrix cameraMatrix{};
+size_t cameraReads, billboardReads;
 
 template <class T> void put(Object object, size_t offset, T value) {
     std::memcpy(object + offset, &value, sizeof(value));
@@ -133,6 +136,8 @@ void rebuildStub(Object, Object edge, uint8_t, uint8_t, void*) {
     ++rebuilds;
 }
 void refreshStub(Object, Object) {}
+void* cameraStub(void*) { ++cameraReads; return manager.data(); }
+Matrix* billboardStub(void*, Matrix* output) { ++billboardReads; *output = cameraMatrix; return output; }
 void nativeToolStub(Object, int, int) { ++nativeCalls; }
 bool buttonStub(void*, char*) { ++buttonCalls; return true; }
 void panelStub(void*) { ++panelCalls; }
@@ -141,7 +146,8 @@ void lineStub(void*, const Point* a, const Point* b, uint32_t color, void*) {
     if (color == 0xffffff40) {
         ++labelCalls; panelsAtLabel = panelCalls;
         assert(std::isfinite(a->x) && std::isfinite(b->z));
-        assert(std::abs(a->y - 2.8f) < 0.001f && std::abs(b->y - 2.8f) < 0.001f);
+        if (!renderCamera) assert(std::abs(a->y - 2.8f) < 0.001f && std::abs(b->y - 2.8f) < 0.001f);
+        glyphPoints.push_back(*a); glyphPoints.push_back(*b);
     }
 }
 void logStub(const char*, ...) {}
@@ -476,5 +482,46 @@ int main() {
     assert(labelCalls == renderedLabels);
     terrainExtent = 20480;
 
-    std::puts("Grid fifths, whole-grid endpoints, diameter line glyphs, rail hook, independent radii, extended geometry, ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
+    // The same glyph must have identical screen-plane coordinates at every yaw and pitch.
+    renderCamera = cameraStub; billboardMatrix = billboardStub;
+    const Point labelAnchor{10, 2.8f, 20};
+    std::vector<Point> reference;
+    for (float pitch : {0.0f, 0.6f, 1.57079632679f}) {
+        for (float yaw : {0.0f, 1.57079632679f, 3.14159265359f, 4.71238898038f}) {
+            cameraMatrix = {};
+            cameraMatrix.m[0] = std::cos(yaw); cameraMatrix.m[2] = std::sin(yaw);
+            cameraMatrix.m[4] = -std::sin(yaw)*std::sin(pitch);
+            cameraMatrix.m[5] = std::cos(pitch);
+            cameraMatrix.m[6] = std::cos(yaw)*std::sin(pitch);
+            LabelBasis basis;
+            assert(billboardBasis(cameraMatrix, basis));
+            glyphPoints.clear();
+            drawDiameter(labelRing);
+            assert(glyphPoints.size() == 14);
+            std::vector<Point> projected;
+            const Point normal{basis.right.y*basis.up.z - basis.right.z*basis.up.y,
+                               basis.right.z*basis.up.x - basis.right.x*basis.up.z,
+                               basis.right.x*basis.up.y - basis.right.y*basis.up.x};
+            for (const auto& p : glyphPoints) {
+                const Point d{p.x-labelAnchor.x, p.y-labelAnchor.y, p.z-labelAnchor.z};
+                projected.push_back({d.x*basis.right.x + d.y*basis.right.y + d.z*basis.right.z,
+                                     d.x*basis.up.x + d.y*basis.up.y + d.z*basis.up.z,
+                                     d.x*normal.x + d.y*normal.y + d.z*normal.z});
+                assert(std::abs(projected.back().z) < 0.0001f);
+            }
+            if (reference.empty()) reference = projected;
+            else for (size_t i = 0; i < reference.size(); ++i)
+                assert(samePoint(reference[i], projected[i], 0.0001f));
+        }
+    }
+    assert(cameraReads == 12 && billboardReads == 12);
+    Matrix invalidMatrix{};
+    LabelBasis basis;
+    assert(!billboardBasis(invalidMatrix, basis));
+    invalidMatrix.m[0] = 1; invalidMatrix.m[4] = 1;
+    assert(!billboardBasis(invalidMatrix, basis));
+    invalidMatrix.m[4] = 0; invalidMatrix.m[5] = NAN;
+    assert(!billboardBasis(invalidMatrix, basis));
+
+    std::puts("Camera-facing glyphs across yaw/pitch, grid fifths, whole-grid endpoints, diameter line glyphs, rail hook, independent radii, extended geometry, ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
 }
