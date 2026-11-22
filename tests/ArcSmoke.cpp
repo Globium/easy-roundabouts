@@ -584,7 +584,20 @@ int main() {
         assert(updateRadius(tool, g, network, -1));
         assert(std::abs(upper - tool.radius - g / 5) < 0.00002f);
         assert(updateRadius(tool, g, network, -10000));
-        assert(tool.radiusTick % 5 == 0 && tool.radius >= (railway ? 50 : 15));
+        if (network == Network::Footpath) {
+            assert(tool.radiusTick == 6 && tool.radius == 1.2f * g);
+            Ring smallest;
+            assert(makeRing({10,0,20}, tool.radius, nullptr, smallest));
+            wchar_t diameter[16]{};
+            smallest.gridCell = g;
+            diameterLabel(smallest, diameter, std::size(diameter));
+            assert(std::wcscmp(diameter, L"2.4") == 0);
+            assert(updateRadius(tool, g, network, 1));
+            assert(tool.radiusTick == 7);
+            assert(updateRadius(tool, g, network, -1) && tool.radiusTick == 6);
+        } else {
+            assert(tool.radiusTick % 5 == 0 && tool.radius >= (railway ? 50 : 15));
+        }
     }
     ToolState invalidScale;
     assert(!updateRadius(invalidScale, 0, Network::Road, 1));

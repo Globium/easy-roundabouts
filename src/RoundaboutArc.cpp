@@ -325,9 +325,11 @@ float gridSpacing(void* terrain) {
 
 bool updateRadius(ToolState& tool, float grid, Network network, float wheel) {
     if (!std::isfinite(grid) || grid <= 0 || !std::isfinite(wheel)) return false;
-    // Endpoints are whole grid cells; wheel movement is a fifth of a cell.
+    // Wheel movement is a fifth of a cell. Pedestrians also allow the proven 1.2G radius.
     const double minimum = network == Network::Rail ? 50.0 : 15.0;
-    const int low = static_cast<int>(std::ceil(minimum / grid)) * 5;
+    const int low = network == Network::Footpath
+        ? std::max(6, static_cast<int>(std::ceil(5.0 / grid * 5)))
+        : static_cast<int>(std::ceil(minimum / grid)) * 5;
     const int high = static_cast<int>(std::floor((network == Network::Rail ? 500.0 : 100.0) / grid)) * 5;
     if (low > high) return false;
     const int steps = static_cast<int>(std::clamp(std::round(wheel), -10000.0f, 10000.0f));
@@ -1125,7 +1127,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         }
     }
     info->name = "Roundabout Arc";
-    info->version = "0.5.1-footpaths-prototype";
+    info->version = "0.5.2-footpaths-prototype";
     return 0;
 }
 
