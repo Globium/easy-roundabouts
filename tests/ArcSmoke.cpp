@@ -57,16 +57,13 @@ uintptr_t routeStub(Object p, const Point* point, int kind, int surface, uint8_t
     assert(p == manager.data());
     if (state.network == Network::Footpath) assert(controllerMemory[parallelModeOffset] == 0);
     assert(kind == expectedKind && surface == expectedSurface && list->end == list->capacity && list->end > list->begin);
-    if (read<int>(p, 0x258) == 0) {
-        // Native car routing discards intervals of 3 m or less. Validate the
-        // actual construction input rather than only the visible ring outline.
-        Point previous = read<Point>(read<Object>(p, startNodeOffset), 4);
-        for (auto* sample = list->begin; sample != list->end; ++sample) {
-            assert(std::hypot(sample->position.x - previous.x, sample->position.z - previous.z) > 3.0f);
-            previous = sample->position;
-        }
-        assert(std::hypot(point->x - previous.x, point->z - previous.z) > 3.0f);
+    // Native short-edge connection checks need the original dense input.
+    Point previous = read<Point>(read<Object>(p, startNodeOffset), 4);
+    for (auto* sample = list->begin; sample != list->end; ++sample) {
+        assert(extent(previous, sample->position, 2.001f));
+        previous = sample->position;
     }
+    assert(extent(previous, *point, 2.001f));
     auto* node = nodeAt(*point);
     p[endAttachedOffset] = node != nullptr;
     // The engine keeps the preview endpoint and its real attachment separately.
@@ -276,10 +273,25 @@ int main() {
     // Cover every supported road radius tick, including the minimum, with
     // all four construction arcs. The preview remains at its finer spacing.
     setup();
-    for (int tick = 10; tick <= 256; ++tick) {
+    for (int tick = 8; tick <= 256; ++tick) {
         assert(makeRing(center, tick * 1.953125f, nullptr, ring));
         for (size_t arc = 0; arc < 4; ++arc)
             assert(prepareArc(manager.data(), ring, arc, expectedKind, expectedSurface, nullptr, nullptr));
+        assert(ring.spans - 1 > 8); // Includes the former 6.4-diameter failure.
+        std::vector<Sample> dense(ring.spans - 1);
+        for (size_t i = 0; i < dense.size(); ++i) dense[i].position = ring.points[i + 1];
+        std::vector<Point> driving;
+        for (int reverse = 0; reverse < 2; ++reverse) {
+            const auto& start = ring.points[reverse ? ring.spans : 0];
+            const auto& end = ring.points[reverse ? 0 : ring.spans];
+            if (reverse) std::reverse(dense.begin(), dense.end());
+            assert(smoothSamples(start, end, center, ring.radius, dense.data(), dense.size(), nullptr, driving, true));
+            assert(driving.size() < dense.size() && driving.size() >= 2);
+            for (size_t i = 1; i < driving.size(); ++i) {
+                assert(std::hypot(driving[i].x - driving[i-1].x, driving[i].z - driving[i-1].z) > 3.0f);
+                assert(std::abs(std::hypot(driving[i].x-center.x, driving[i].z-center.z)-ring.radius)<0.002f);
+            }
+        }
     }
     state.radius = 35;
     assert(makeRing(center, state.radius, nullptr, ring));

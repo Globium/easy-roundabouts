@@ -655,16 +655,9 @@ bool prepareArc(Object planner, const Ring& ring, size_t arc, int kind, int surf
     const Point direction{};
     nativeStartRoute(planner, &start, 0, 0, -20, startNode, &direction);
     std::array<Sample, maxArcSpans> samples{};
-    // The car trajectory builder (0x683240) skips sample intervals <= 3 m.
-    // Keep the 2 m outline for preview/collision checks, but feed road construction
-    // points about 5 m apart so its driving path retains the curve.
-    const bool road = read<int>(planner, 0x258) == 0;
-    const size_t spans = road
-        ? std::max<size_t>(2, static_cast<size_t>(ring.radius * 1.57079632679f / 5.0f))
-        : ring.spans;
-    for (size_t i = 1; i < spans; ++i)
-        samples[i - 1].position = ring.points[first + i * ring.spans / spans];
-    const SampleList list{samples.data(), samples.data() + spans - 1, samples.data() + spans - 1};
+    // Keep dense samples until the native connection checks have accepted all arcs.
+    for (size_t i = 1; i < ring.spans; ++i) samples[i - 1].position = ring.points[first + i];
+    const SampleList list{samples.data(), samples.data() + ring.spans - 1, samples.data() + ring.spans - 1};
     nativeBuildRoute(planner, &end, kind, surface, 0, 0, 0, &list, 0, 0);
 
     Point actualStart, actualEnd;
@@ -799,7 +792,7 @@ bool splitOpenRing(Object planner, const Baseline& baseline, std::vector<Object>
 }
 
 bool smoothSamples(const Point& start, const Point& end, const Point& center, float radius,
-                   const Sample* samples, size_t count, void* terrain, std::vector<Point>& positions) {
+                   const Sample* samples, size_t count, void* terrain, std::vector<Point>& positions, bool road = false) {
     if (!samples || count < 2 || count > 8192 || radius < 5 || !std::isfinite(radius)) return false;
     constexpr double tau = 6.283185307179586;
     const auto angleOf = [&](const Point& point) {
@@ -823,9 +816,14 @@ bool smoothSamples(const Point& start, const Point& end, const Point& center, fl
     };
     const double from = margin(start, samples[0].position);
     const double to = margin(end, samples[count - 1].position);
-    positions.resize(count);
-    for (size_t i = 0; i < count; ++i) {
-        const double distance = from + (length - from - to) * i / (count - 1);
+    // Cars ignore intervals <= 3 m. Reduce only the completed road geometry,
+    // after native short-edge connection checks have finished. Keep both margins.
+    const size_t outputCount = road
+        ? std::min(count, std::max<size_t>(2, static_cast<size_t>((length - from - to) / 5.0) + 1))
+        : count;
+    positions.resize(outputCount);
+    for (size_t i = 0; i < outputCount; ++i) {
+        const double distance = from + (length - from - to) * i / (outputCount - 1);
         const double angle = startAngle + travel * distance / length;
         auto& point = positions[i];
         point = {center.x + radius * static_cast<float>(std::cos(angle)), center.y,
@@ -858,7 +856,7 @@ bool smoothRing(Object planner, const std::vector<Object>& edges, const Ring& ri
             limit - begin > 8192 * sizeof(Sample) || !host->readablePtr(reinterpret_cast<void*>(begin), limit - begin)) return false;
         Repair repair{edge, reinterpret_cast<Sample*>(begin), {}};
         if (!smoothSamples(start, end, ring.center, ring.radius, repair.samples,
-                           (limit - begin) / sizeof(Sample), terrain, repair.positions)) return false;
+                           (limit - begin) / sizeof(Sample), terrain, repair.positions, read<int>(planner, 0x258) == 0)) return false;
         repairs.push_back(std::move(repair));
         nodes.insert(a);
         nodes.insert(b);
@@ -868,6 +866,10 @@ bool smoothRing(Object planner, const std::vector<Object>& edges, const Ring& ri
             // Preserve the engine-owned second triple and the native lane/site metadata.
             repair.samples[i].position = repair.positions[i];
         }
+        // Sample is a trivial 24-byte record. Shrink the live range in the
+        // existing engine allocation; retain its begin/capacity and allocator.
+        const auto end = repair.samples + repair.positions.size();
+        std::memcpy(repair.edge + 0x10, &end, sizeof(end));
     }
     for (auto* node : nodes) nativeRefreshNode(planner, node);
     for (auto& repair : repairs) nativeRebuildEdge(planner, repair.edge, 0, 1, nullptr);
@@ -1156,7 +1158,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         }
     }
     info->name = "Easy Roundabouts";
-    info->version = "0.5.4";
+    info->version = "0.5.5";
     return 0;
 }
 
