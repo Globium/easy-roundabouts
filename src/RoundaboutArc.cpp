@@ -15,6 +15,7 @@
 namespace {
 constexpr size_t roadToolRva = 0x3d0030;
 constexpr size_t railToolRva = 0x3d4670;
+constexpr size_t footpathToolRva = 0x3d67f0;
 constexpr size_t maxArcSpans = 400;
 constexpr size_t buildRouteRva = 0x4fca80;
 constexpr size_t validateRouteRva = 0x51d0f0;
@@ -31,6 +32,8 @@ constexpr size_t worldPointerRva = 0x9941f0;
 constexpr size_t debugDrawContextRva = 0x9eacd0;
 constexpr size_t roadPlannerOffset = 0xf7a0;
 constexpr size_t railPlannerOffset = 0xf908;
+constexpr size_t footpathPlannerOffset = 0xf968;
+constexpr size_t parallelModeOffset = 0xf600;
 constexpr size_t dragOffset = 0xd2ac;
 constexpr size_t cursorOffset = 0xf6c;
 constexpr size_t validOffset = 0x315;
@@ -104,6 +107,7 @@ using EndPanelDraw = void (*)(void*);
 const TsmHost* host = nullptr;
 RoadTool nativeRoadTool = nullptr;
 RoadTool nativeRailTool = nullptr;
+RoadTool nativeFootpathTool = nullptr;
 BuildRoute nativeBuildRoute = nullptr;
 ValidateRoute nativeValidateRoute = nullptr;
 StartRoute nativeStartRoute = nullptr;
@@ -132,8 +136,10 @@ InputButton nativeButtonPress = nullptr;
 EndPanelDraw nativeEndPanelDraw = nullptr;
 void** axisSlot = nullptr;
 
+enum class Network { Road, Rail, Footpath };
+
 struct ToolState {
-    bool railway = false;
+    Network network = Network::Road;
     bool enabled = false;
     bool pressHandled = false;
     bool swallowRelease = false;
@@ -142,11 +148,36 @@ struct ToolState {
     float gridCell = 0;
     float wheelSteps = 0;
     unsigned char* planner = nullptr;
+    unsigned char* controller = nullptr;
     ULONGLONG updated = 0;
 };
 thread_local ToolState state;
 thread_local int roadRadiusTicks = 20;
 thread_local int railRadiusTicks = 75;
+thread_local int footpathRadiusTicks = 10;
+
+int& rememberedRadius(Network network) {
+    if (network == Network::Rail) return railRadiusTicks;
+    if (network == Network::Footpath) return footpathRadiusTicks;
+    return roadRadiusTicks;
+}
+
+// Parallel Footpaths reads the native F4 flag inside its route and input hooks.
+// Suppress it only for our calls, preserving the user's setting on every exit.
+struct ScopedParallelPause {
+    unsigned char* flag = nullptr;
+    unsigned char saved = 0;
+    explicit ScopedParallelPause(unsigned char* controller) {
+        if (controller && host->readablePtr(controller + parallelModeOffset, 1)) {
+            flag = controller + parallelModeOffset;
+            saved = *flag;
+            *flag = 0;
+        }
+    }
+    ~ScopedParallelPause() { if (flag) *flag = saved; }
+    ScopedParallelPause(const ScopedParallelPause&) = delete;
+    ScopedParallelPause& operator=(const ScopedParallelPause&) = delete;
+};
 
 struct ActivationBinding {
     unsigned modifiers = 1;
@@ -251,7 +282,12 @@ bool swapAxis(InputAxis expected, InputAxis replacement) {
 void refreshInput(void* input, HWND window, void* timer) {
     // Release our slot before the other input hooks choose who owns this frame.
     swapAxis(filteredAxis, nativeInputAxis);
-    previousRefresh(input, window, timer);
+    {
+        const bool ownFootpath = state.network == Network::Footpath && state.enabled &&
+            GetTickCount64() - state.updated <= 150 && activationDown();
+        ScopedParallelPause pause(ownFootpath ? state.controller : nullptr);
+        previousRefresh(input, window, timer);
+    }
     if (!state.enabled || GetTickCount64() - state.updated > 150 || !activationDown()) return;
     if (!swapAxis(nativeInputAxis, filteredAxis)) return;
     char zoom[] = "ZOOM";
@@ -287,11 +323,12 @@ float gridSpacing(void* terrain) {
     return spacing >= 1 && spacing <= 100 ? spacing : 0;
 }
 
-bool updateRadius(ToolState& tool, float grid, bool railway, float wheel) {
+bool updateRadius(ToolState& tool, float grid, Network network, float wheel) {
     if (!std::isfinite(grid) || grid <= 0 || !std::isfinite(wheel)) return false;
     // Endpoints are whole grid cells; wheel movement is a fifth of a cell.
-    const int low = static_cast<int>(std::ceil((railway ? 50.0 : 15.0) / grid)) * 5;
-    const int high = static_cast<int>(std::floor((railway ? 500.0 : 100.0) / grid)) * 5;
+    const double minimum = network == Network::Rail ? 50.0 : 15.0;
+    const int low = static_cast<int>(std::ceil(minimum / grid)) * 5;
+    const int high = static_cast<int>(std::floor((network == Network::Rail ? 500.0 : 100.0) / grid)) * 5;
     if (low > high) return false;
     const int steps = static_cast<int>(std::clamp(std::round(wheel), -10000.0f, 10000.0f));
     tool.radiusTick = std::clamp(tool.radiusTick + steps, low, high);
@@ -320,7 +357,7 @@ Preview preview;
 
 bool makeRing(Point center, float radius, void* terrain, Ring& ring) {
     if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
-        !std::isfinite(radius) || radius < 15.0f || radius > 500.0f) return false;
+        !std::isfinite(radius) || radius < 5.0f || radius > 500.0f) return false;
     constexpr float halfPi = 1.57079632679f;
     ring.center = center;
     ring.radius = radius;
@@ -747,7 +784,7 @@ bool splitOpenRing(Object planner, const Baseline& baseline, std::vector<Object>
 
 bool smoothSamples(const Point& start, const Point& end, const Point& center, float radius,
                    const Sample* samples, size_t count, void* terrain, std::vector<Point>& positions) {
-    if (!samples || count < 2 || count > 8192 || radius < 15 || !std::isfinite(radius)) return false;
+    if (!samples || count < 2 || count > 8192 || radius < 5 || !std::isfinite(radius)) return false;
     constexpr double tau = 6.283185307179586;
     const auto angleOf = [&](const Point& point) {
         return std::atan2(static_cast<double>(point.z) - center.z, static_cast<double>(point.x) - center.x);
@@ -822,7 +859,25 @@ bool smoothRing(Object planner, const std::vector<Object>& edges, const Ring& ri
     return true;
 }
 
-bool placeRing(Object planner, const Ring& ring, const Point& center, int kind, int surface) {
+bool clearOfOtherNetworks(Object controller, Object selectedPlanner, const Ring& ring) {
+    if (!controller) return true; // Geometry-only callers have no tool controller.
+    for (const auto offset : {roadPlannerOffset, railPlannerOffset, footpathPlannerOffset}) {
+        if (!host->readablePtr(controller + offset, sizeof(Object))) return false;
+        auto* other = read<Object>(controller, offset);
+        if (!other || other == selectedPlanner) continue;
+        EdgeList edges;
+        if (!getEdges(other, edges) || !clearOfExistingRoads(edges, ring.center, ring.radius)) {
+            const char* network = offset == roadPlannerOffset ? "road" : offset == railPlannerOffset ? "railway" : "footpath";
+            host->log("[Roundabout Arc] Ring rejected: existing %s near circumference.", network);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool placeRing(Object planner, const Ring& ring, const Point& center, int kind, int surface,
+               Object controller = nullptr) {
+    if (!clearOfOtherNetworks(controller, planner, ring)) return false;
     EdgeList initial;
     if (!getEdges(planner, initial) || !clearOfExistingRoads(initial, center, state.radius)) {
         host->log("[Roundabout Arc] Ring rejected: existing road near circumference.");
@@ -903,8 +958,15 @@ bool supportsGroundRail(int kind, int surface) {
     return (surface == 0 && kind >= 0 && kind <= 2) || (kind == 0 && surface == 1);
 }
 
-void networkTool(Object controller, int kind, int surface, bool railway) {
-    const auto originalTool = railway ? nativeRailTool : nativeRoadTool;
+bool supportsGroundFootpath(int kind, int surface) {
+    return (surface == 0 && kind >= -1 && kind <= 2) ||
+           (surface == 1 && (kind == 1 || kind == 2));
+}
+
+void networkTool(Object controller, int kind, int surface, Network network) {
+    const bool railway = network == Network::Rail;
+    const bool footpath = network == Network::Footpath;
+    const auto originalTool = footpath ? nativeFootpathTool : railway ? nativeRailTool : nativeRoadTool;
     const auto now = GetTickCount64();
     const bool chord = activationDown();
     const bool held = host->exeBase[mouseHeldRva] != 0;
@@ -914,7 +976,7 @@ void networkTool(Object controller, int kind, int surface, bool railway) {
         state.wheelSteps = 0;
         if (!held) state.swallowRelease = false;
     };
-    if (!(railway ? supportsGroundRail(kind, surface) : supportsGroundRoad(kind)) || controller[0xfbc] || controller[0xfbe] || controller[0xfc3] || controller[dragOffset]) {
+    if (!(footpath ? supportsGroundFootpath(kind, surface) : railway ? supportsGroundRail(kind, surface) : supportsGroundRoad(kind)) || controller[0xfbc] || controller[0xfbe] || controller[0xfc3] || controller[dragOffset]) {
         if (state.swallowRelease) finishCapturedClick();
         else {
             state.enabled = false;
@@ -922,7 +984,7 @@ void networkTool(Object controller, int kind, int surface, bool railway) {
         }
         return;
     }
-    auto* planner = read<Object>(controller, railway ? railPlannerOffset : roadPlannerOffset);
+    auto* planner = read<Object>(controller, footpath ? footpathPlannerOffset : railway ? railPlannerOffset : roadPlannerOffset);
     if (!planner || !host->readablePtr(planner, endAttachedOffset + 1)) {
         if (state.swallowRelease) finishCapturedClick();
         else {
@@ -931,16 +993,17 @@ void networkTool(Object controller, int kind, int surface, bool railway) {
         }
         return;
     }
-    if (state.planner != planner || state.railway != railway || now - state.updated > 500) {
+    if (state.planner != planner || state.network != network || now - state.updated > 500) {
         const bool captured = state.swallowRelease;
-        if (state.planner) (state.railway ? railRadiusTicks : roadRadiusTicks) = state.radiusTick;
-        const int radiusTick = railway ? railRadiusTicks : roadRadiusTicks;
+        if (state.planner) rememberedRadius(state.network) = state.radiusTick;
+        const int radiusTick = rememberedRadius(network);
         state = {};
         state.radiusTick = radiusTick;
         state.planner = planner;
         state.swallowRelease = captured;
     }
-    state.railway = railway;
+    state.network = network;
+    state.controller = controller;
     state.updated = now;
     state.enabled = chord && !keyDown(VK_ESCAPE) && !keyDown(VK_RBUTTON);
     if (!state.enabled) {
@@ -961,21 +1024,34 @@ void networkTool(Object controller, int kind, int surface, bool railway) {
     if (!world || !host->readablePtr(world + terrainOffset, sizeof(void*))) return;
     auto* terrain = read<void*>(world, terrainOffset);
     if (!terrain || !host->readablePtr(terrain, sizeof(void*))) return;
-    if (!updateRadius(state, gridSpacing(terrain), railway, wheel)) return;
+    if (!updateRadius(state, gridSpacing(terrain), network, wheel)) return;
     const auto center = read<Point>(controller, cursorOffset);
     Ring ring;
     if (!makeRing(center, state.radius, terrain, ring)) return;
-    ring.halfWidth = railway ? 1.5f : 3.5f;
+    ring.halfWidth = footpath ? 1.0f : railway ? 1.5f : 3.5f;
     ring.gridCell = state.gridCell;
     publishPreview(ring, center);
     if (place) {
         host->log("[Roundabout Arc] Requested %s ring: kind %d, surface %d, radius %.0f m.",
-                  railway ? "railway" : "road", kind, surface, state.radius);
-        placeRing(planner, ring, center, kind, surface);
+                  footpath ? "footpath" : railway ? "railway" : "road", kind, surface, state.radius);
+        ScopedParallelPause pause(footpath ? controller : nullptr);
+        placeRing(planner, ring, center, kind, surface, controller);
     }
 }
-void roadTool(Object controller, int kind, int surface) { networkTool(controller, kind, surface, false); }
-void railTool(Object controller, int kind, int surface) { networkTool(controller, kind, surface, true); }
+void roadTool(Object controller, int kind, int surface) { networkTool(controller, kind, surface, Network::Road); }
+void railTool(Object controller, int kind, int surface) { networkTool(controller, kind, surface, Network::Rail); }
+void footpathTool(Object controller, int kind, int surface) { networkTool(controller, kind, surface, Network::Footpath); }
+
+// The loader's absolute FF25 jump is position independent. Copying all 14 bytes
+// into a trampoline safely delegates to an earlier plugin's tool hook.
+size_t footpathHookSize(const unsigned char* target) {
+    if (!std::memcmp(target, railToolBytes, sizeof(railToolBytes))) return sizeof(railToolBytes);
+    constexpr unsigned char jump[] = {0xff, 0x25, 0, 0, 0, 0};
+    if (std::memcmp(target, jump, sizeof(jump))) return 0;
+    uintptr_t destination = 0;
+    std::memcpy(&destination, target + sizeof(jump), sizeof(destination));
+    return destination && host->readablePtr(reinterpret_cast<void*>(destination), 1) ? 14 : 0;
+}
 } // namespace
 
 extern "C" __declspec(dllexport) unsigned TsmPluginApiVersion() { return TSM_API_VERSION; }
@@ -992,6 +1068,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         pe->FileHeader.TimeDateStamp != 0x6a8d4087 ||
         std::memcmp(api->exeBase + roadToolRva, roadToolBytes, sizeof(roadToolBytes)) ||
         std::memcmp(api->exeBase + railToolRva, railToolBytes, sizeof(railToolBytes)) ||
+        std::memcmp(api->exeBase + footpathToolRva, railToolBytes, sizeof(railToolBytes)) ||
         std::memcmp(api->exeBase + buildRouteRva, buildRouteBytes, sizeof(buildRouteBytes)) ||
         std::memcmp(api->exeBase + validateRouteRva, validateRouteBytes, sizeof(validateRouteBytes)) ||
         std::memcmp(api->exeBase + startRouteRva, startRouteBytes, sizeof(startRouteBytes)) ||
@@ -1048,7 +1125,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         }
     }
     info->name = "Roundabout Arc";
-    info->version = "0.4.6-collision-prototype";
+    info->version = "0.5.1-footpaths-prototype";
     return 0;
 }
 
@@ -1073,6 +1150,18 @@ extern "C" __declspec(dllexport) int TsmPluginStart() {
     } else {
         // The road hook is already active, so the DLL must remain loaded.
         host->log("[Roundabout Arc] Railway hook unavailable; road rings remain enabled.");
+    }
+    original = nullptr;
+    auto* footpathEntry = host->exeBase + footpathToolRva;
+    const auto footpathBytes = footpathHookSize(footpathEntry);
+    std::array<unsigned char, sizeof(railToolBytes)> expectedFootpath{};
+    if (footpathBytes) std::memcpy(expectedFootpath.data(), footpathEntry, footpathBytes);
+    if (footpathBytes && host->installInlineHook(footpathEntry, reinterpret_cast<void*>(&footpathTool), &original,
+            expectedFootpath.data(), footpathBytes, "RoundaboutArc.FootpathTool")) {
+        nativeFootpathTool = reinterpret_cast<RoadTool>(original);
+        host->log("[Roundabout Arc] Footpath hook installed%s.", footpathBytes == 14 ? " (chained)" : "");
+    } else {
+        host->log("[Roundabout Arc] Footpath hook unavailable; road and rail rings remain enabled.");
     }
     axisSlot = host->findIatSlot(host->exeModule, "C3DDLL64.dll", "?CommonInterfaceGetAxisValue@C3D_INPUT@@QEAAMPEADPEAHMM@Z");
     if (axisSlot && *axisSlot) {

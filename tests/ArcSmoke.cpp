@@ -55,6 +55,7 @@ Object nodeAt(const Point& point) {
 uintptr_t routeStub(Object p, const Point* point, int kind, int surface, uint8_t, uint8_t, uint8_t,
                     const SampleList* list, uint8_t, uint8_t) {
     assert(p == manager.data());
+    if (state.network == Network::Footpath) assert(controllerMemory[parallelModeOffset] == 0);
     assert(kind == expectedKind && surface == expectedSurface && list->end == list->capacity && list->end > list->begin);
     auto* node = nodeAt(*point);
     p[endAttachedOffset] = node != nullptr;
@@ -179,7 +180,9 @@ void setup() {
     state = {};
     mockTypeCount = 0; mockFragmentCounts = {}; mockBuildingTypes = {}; mockFragments = {};
     state.radius = 35;
-    roadRadiusTicks = 20; railRadiusTicks = 75;
+    for (const auto offset : {roadPlannerOffset, railPlannerOffset, footpathPlannerOffset})
+        put(controllerMemory.data(), offset, manager.data());
+    roadRadiusTicks = 20; railRadiusTicks = 75; footpathRadiusTicks = 10;
     put(image.data(), worldPointerRva, worldMemory.data());
     put(worldMemory.data(), terrainOffset, worldMemory.data());
     put(worldMemory.data(), 0xff8, worldMemory.data());
@@ -215,6 +218,7 @@ int main() {
     nativeRefreshNode = refreshStub;
     nativeRoadTool = nativeToolStub;
     nativeRailTool = nativeToolStub;
+    nativeFootpathTool = nativeToolStub;
     nativeResetPreview = resetStub;
 
     ActivationBinding parsed;
@@ -239,7 +243,7 @@ int main() {
 
     Ring ring;
     const Point center{10, 0, 20};
-    for (float radius : {15.0f, 35.0f, 100.0f, 150.0f, 500.0f}) {
+    for (float radius : {5.0f, 9.765625f, 15.0f, 35.0f, 100.0f, 150.0f, 500.0f}) {
         assert(makeRing(center, radius, nullptr, ring));
         for (size_t i = 0; i < ring.spans * 4; ++i) {
             const auto& p = ring.points[i];
@@ -401,7 +405,7 @@ int main() {
         image[mousePressedRva] = image[mouseHeldRva] = 0;
         altHeld = rHeld = true;
         railTool(controllerMemory.data(), expectedKind, expectedSurface);
-        assert(state.railway && state.radius == 150 && preview.ring.halfWidth == 1.5f);
+        assert(state.network == Network::Rail && state.radius == 150 && preview.ring.halfWidth == 1.5f);
         state.wheelSteps = 1;
         railTool(controllerMemory.data(), expectedKind, expectedSurface);
         assert(state.radius == 152);
@@ -440,40 +444,152 @@ int main() {
     put(controllerMemory.data(), roadPlannerOffset, manager.data());
     put(controllerMemory.data(), railPlannerOffset, worldMemory.data());
     roadTool(controllerMemory.data(), 1, 0);
-    assert(!state.railway && state.radius == 40 && preview.ring.halfWidth == 3.5f);
+    assert(state.network == Network::Road && state.radius == 40 && preview.ring.halfWidth == 3.5f);
     state.wheelSteps = 1;
     roadTool(controllerMemory.data(), 1, 0);
     railTool(controllerMemory.data(), 1, 0);
-    assert(state.railway && state.radius == 50);
+    assert(state.network == Network::Rail && state.radius == 50);
     roadTool(controllerMemory.data(), 1, 0);
-    assert(!state.railway && state.radius == 42);
+    assert(state.network == Network::Road && state.radius == 42);
+
+    // Each supported pedestrian surface uses its own planner; F4 is restored.
+    for (const auto variant : {std::array<int,2>{-1,0}, {0,0}, {1,0}, {2,0}, {1,1}, {2,1}}) {
+        setup();
+        expectedKind = variant[0]; expectedSurface = variant[1];
+        put(controllerMemory.data(), roadPlannerOffset, static_cast<Object>(nullptr));
+        put(controllerMemory.data(), railPlannerOffset, static_cast<Object>(nullptr));
+        put(controllerMemory.data(), footpathPlannerOffset, manager.data());
+        put(controllerMemory.data(), cursorOffset, Point{10,2,20});
+        controllerMemory[parallelModeOffset] = 1;
+        image[mousePressedRva] = image[mouseHeldRva] = 0;
+        altHeld = rHeld = true;
+        footpathTool(controllerMemory.data(), expectedKind, expectedSurface);
+        assert(state.network == Network::Footpath && state.radius == 20 && preview.ring.halfWidth == 1);
+        state.wheelSteps = 1;
+        footpathTool(controllerMemory.data(), expectedKind, expectedSurface);
+        assert(state.radius == 22);
+        image[mousePressedRva] = image[mouseHeldRva] = 1;
+        footpathTool(controllerMemory.data(), expectedKind, expectedSurface);
+        assert(commits == 4 && removes == 0 && nativeCalls == 0 && rebuilds > 0);
+        assert(controllerMemory[parallelModeOffset] == 1);
+        assert(read<Object>(active[1], edgeStartOffset) == read<Object>(active.back(), edgeEndOffset));
+        footpathTool(controllerMemory.data(), expectedKind, expectedSurface);
+        assert(commits == 4);
+        image[mousePressedRva] = image[mouseHeldRva] = 0;
+        altHeld = false;
+        footpathTool(controllerMemory.data(), expectedKind, expectedSurface);
+        footpathTool(controllerMemory.data(), expectedKind, expectedSurface);
+        assert(nativeCalls == 1 && controllerMemory[parallelModeOffset] == 1);
+    }
+    for (const auto variant : {std::array<int,2>{10,0}, {20,0}, {100,0}, {101,0}, {0,1}, {1,2}}) {
+        setup(); altHeld = rHeld = true;
+        footpathTool(controllerMemory.data(), variant[0], variant[1]);
+        assert(nativeCalls == 1 && commits == 0 && !state.enabled);
+    }
+    // Failed preflight must also restore the parallel-mode setting.
+    setup(); expectedKind = 1; expectedSurface = 0;
+    altHeld = rHeld = true; failAfter = 0;
+    image[mousePressedRva] = image[mouseHeldRva] = 1;
+    footpathTool(controllerMemory.data(), 1, 0);
+    assert(commits == 0 && controllerMemory[parallelModeOffset] == 1);
+    // Wheel ownership suppresses the parallel input hook only during refresh.
+    previousRefresh = [](void*, HWND, void*) { assert(controllerMemory[parallelModeOffset] == 0); };
+    axisSlot = nullptr;
+    refreshInput(nullptr, nullptr, nullptr);
+    assert(controllerMemory[parallelModeOffset] == 1);
+    previousRefresh = [](void*, HWND, void*) { assert(controllerMemory[parallelModeOffset] == 1); };
+    state.enabled = false;
+    refreshInput(nullptr, nullptr, nullptr);
+    previousRefresh = nullptr;
+    // Independent radii survive switching between all three tools.
+    setup();
+    altHeld = rHeld = true;
+    image[mousePressedRva] = image[mouseHeldRva] = 0;
+    put(controllerMemory.data(), roadPlannerOffset, manager.data());
+    put(controllerMemory.data(), railPlannerOffset, manager.data());
+    footpathTool(controllerMemory.data(), 1, 0);
+    state.wheelSteps = 1;
+    footpathTool(controllerMemory.data(), 1, 0);
+    roadTool(controllerMemory.data(), 1, 0);
+    assert(state.radius == 40);
+    railTool(controllerMemory.data(), 1, 0);
+    assert(state.radius == 150);
+    footpathTool(controllerMemory.data(), 1, 0);
+    assert(state.radius == 22);
+    // Only native prologues and a complete loader absolute jump may be chained.
+    std::array<unsigned char, 20> entry{};
+    std::memcpy(entry.data(), railToolBytes, sizeof(railToolBytes));
+    assert(footpathHookSize(entry.data()) == 20);
+    entry.fill(0); entry[0] = 0xff; entry[1] = 0x25;
+    uintptr_t destination = reinterpret_cast<uintptr_t>(&nativeToolStub);
+    std::memcpy(entry.data() + 6, &destination, sizeof(destination));
+    assert(footpathHookSize(entry.data()) == 14);
+    entry[2] = 1;
+    assert(footpathHookSize(entry.data()) == 0);
+    entry.fill(0); entry[0] = 0xff; entry[1] = 0x25;
+    assert(footpathHookSize(entry.data()) == 0);
+
+    // Reject other networks before creating any pedestrian edge, in both directions.
+    for (const auto blockedBy : {roadPlannerOffset, railPlannerOffset}) {
+        setup(); altHeld = rHeld = true;
+        expectedKind = 1; expectedSurface = 0;
+        std::array<unsigned char, 0x800> otherPlanner{};
+        std::array<unsigned char, 512> foreignEdge{};
+        std::array<unsigned char, 20> foreignStart{}, foreignEnd{};
+        put(foreignStart.data(), 4, Point{-1000,2,20});
+        put(foreignEnd.data(), 4, Point{1000,2,20});
+        put(foreignEdge.data(), edgeStartOffset, foreignStart.data());
+        put(foreignEdge.data(), edgeEndOffset, foreignEnd.data());
+        Object obstruction = foreignEdge.data();
+        put(otherPlanner.data(), edgesOffset, EdgeList{&obstruction, &obstruction + 1});
+        put(controllerMemory.data(), blockedBy, otherPlanner.data());
+        image[mousePressedRva] = image[mouseHeldRva] = 1;
+        footpathTool(controllerMemory.data(), 1, 0);
+        assert(commits == 0 && removes == 0 && nativeCalls == 0);
+        // The same protection applies to road/rail rings crossing footpaths.
+        put(controllerMemory.data(), blockedBy, manager.data());
+        put(controllerMemory.data(), footpathPlannerOffset, otherPlanner.data());
+        state = {};
+        if (blockedBy == roadPlannerOffset) roadTool(controllerMemory.data(), 1, 0);
+        else railTool(controllerMemory.data(), 1, 0);
+        assert(commits == 0 && removes == 0);
+        // A network wholly inside the hole may remain; invalid data fails closed.
+        Ring clearanceRing;
+        clearanceRing.center = {10,2,20}; clearanceRing.radius = 40;
+        put(foreignStart.data(), 4, Point{5,2,20});
+        put(foreignEnd.data(), 4, Point{15,2,20});
+        assert(clearOfOtherNetworks(controllerMemory.data(), manager.data(), clearanceRing));
+        put(foreignEdge.data(), edgeStartOffset, static_cast<Object>(nullptr));
+        assert(!clearOfOtherNetworks(controllerMemory.data(), manager.data(), clearanceRing));
+    }
 
     // Radius is indexed in fifths of the actual terrain cell, not rounded metres.
     terrainExtent = 20000;
     const float g = gridSpacing(worldMemory.data());
     assert(std::abs(g - 9.765625f) < 0.000001f);
-    for (bool railway : {false, true}) {
+    for (Network network : {Network::Road, Network::Rail, Network::Footpath}) {
+        const bool railway = network == Network::Rail;
         ToolState tool;
-        tool.radiusTick = railway ? 75 : 20;
-        assert(updateRadius(tool, g, railway, 0));
+        tool.radiusTick = network == Network::Footpath ? 10 : railway ? 75 : 20;
+        assert(updateRadius(tool, g, network, 0));
         const float first = tool.radius;
         assert(std::abs(first / g - std::round(first / g)) < 0.00001f);
-        for (int i = 0; i < 5; ++i) assert(updateRadius(tool, g, railway, 1));
+        for (int i = 0; i < 5; ++i) assert(updateRadius(tool, g, network, 1));
         assert(std::abs(tool.radius - first - g) < 0.00001f);
-        for (int i = 0; i < 5; ++i) assert(updateRadius(tool, g, railway, -1));
+        for (int i = 0; i < 5; ++i) assert(updateRadius(tool, g, network, -1));
         assert(tool.radius == first);
-        for (int i = 0; i < 1000; ++i) assert(updateRadius(tool, g, railway, 1000));
+        for (int i = 0; i < 1000; ++i) assert(updateRadius(tool, g, network, 1000));
         assert(tool.radiusTick % 5 == 0 && tool.radius <= (railway ? 500 : 100));
         const auto upper = tool.radius;
-        assert(updateRadius(tool, g, railway, -1));
+        assert(updateRadius(tool, g, network, -1));
         assert(std::abs(upper - tool.radius - g / 5) < 0.00002f);
-        assert(updateRadius(tool, g, railway, -10000));
+        assert(updateRadius(tool, g, network, -10000));
         assert(tool.radiusTick % 5 == 0 && tool.radius >= (railway ? 50 : 15));
     }
     ToolState invalidScale;
-    assert(!updateRadius(invalidScale, 0, false, 1));
-    assert(!updateRadius(invalidScale, NAN, false, 1));
-    assert(!updateRadius(invalidScale, g, false, NAN));
+    assert(!updateRadius(invalidScale, 0, Network::Road, 1));
+    assert(!updateRadius(invalidScale, NAN, Network::Road, 1));
+    assert(!updateRadius(invalidScale, g, Network::Road, NAN));
     Ring labelRing;
     labelRing.radius = 4 * g; labelRing.gridCell = g;
     wchar_t label[96]{};
@@ -575,5 +691,5 @@ int main() {
     assert(!placeRing(manager.data(), ring, center, 2, 3) && commits == 0);
     buildingFragment = fragmentStub;
 
-    std::puts("Building footprint rejection before placement, physical-camera orientation, grid fifths, whole-grid endpoints, diameter line glyphs, rail hook, independent radii, extended geometry, ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
+    std::puts("Cross-network collision rejection, pedestrian surfaces, F4 restoration, chained footpath hook, building footprint rejection before placement, physical-camera orientation, grid fifths, whole-grid endpoints, diameter line glyphs, rail hook, independent radii, extended geometry, ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
 }
