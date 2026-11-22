@@ -318,6 +318,28 @@ int main() {
     std::reverse(damaged.begin(), damaged.end());
     assert(smoothSamples({10,2,-15}, {45,2,20}, center, 35, damaged.data(), damaged.size(), nullptr, repaired));
 
+    // Native splits can include the endpoint itself among the samples.
+    // Node removal then inserts the endpoint again. Leave horizontal clearance
+    // so different node/road heights cannot create a vertical duplicate segment.
+    for (bool reverse : {false, true}) {
+        const Point a{45, 2, 20}, b{10, 2, 55};
+        std::array<Sample, 30> splitSamples{};
+        for (size_t i = 0; i < splitSamples.size(); ++i) {
+            const float angle = 1.57079632679f * float(i) / float(splitSamples.size()-1);
+            splitSamples[i].position = {10 + 35 * std::cos(angle), 2, 20 + 35 * std::sin(angle)};
+        }
+        splitSamples.front().position = a;
+        splitSamples.back().position = b;
+        if (reverse) std::reverse(splitSamples.begin(), splitSamples.end());
+        const auto& start = reverse ? b : a;
+        const auto& end = reverse ? a : b;
+        assert(smoothSamples(start, end, center, 35, splitSamples.data(), splitSamples.size(), nullptr, repaired, true));
+        assert(std::hypot(repaired.front().x-start.x, repaired.front().z-start.z) > 1.9f);
+        assert(std::hypot(repaired.back().x-end.x, repaired.back().z-end.z) > 1.9f);
+        for (size_t i = 1; i < repaired.size(); ++i)
+            assert(std::hypot(repaired[i].x-repaired[i-1].x, repaired[i].z-repaired[i-1].z) > 3.0f);
+    }
+
     setup();
     placeRing(manager.data(), ring, center, 2, 3);
     assert(commits == 4 && removes == 0 && active.size() == 5 && nodeCount == 6);

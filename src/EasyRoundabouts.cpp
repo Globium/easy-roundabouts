@@ -812,7 +812,12 @@ bool smoothSamples(const Point& start, const Point& end, const Point& center, fl
     if (std::abs(travel) < 0.05 || std::abs(travel) >= tau - 0.01) return false;
     const double length = std::abs(travel) * radius;
     const auto margin = [&](const Point& a, const Point& b) {
-        return std::min<double>(std::hypot(a.x - b.x, a.z - b.z), std::min(8.0, length * 0.1));
+        const double maximum = std::min(8.0, length * 0.1);
+        // Native splitting may leave the first sample exactly on its node.
+        // A later node removal inserts that node into the merged sample list,
+        // producing coincident XZ points at different road/terrain heights.
+        const double minimum = road ? std::min(2.0, maximum) : 0.0;
+        return std::clamp<double>(std::hypot(a.x - b.x, a.z - b.z), minimum, maximum);
     };
     const double from = margin(start, samples[0].position);
     const double to = margin(end, samples[count - 1].position);
@@ -1158,7 +1163,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         }
     }
     info->name = "Easy Roundabouts";
-    info->version = "0.5.5";
+    info->version = "0.5.6";
     return 0;
 }
 
