@@ -450,6 +450,45 @@ bool boxCrossesRing(const Point& low, const Point& high, const Ring& ring) {
     return nearX*nearX + nearZ*nearZ <= outer*outer && farX*farX + farZ*farZ >= inner*inner;
 }
 
+bool buildingFootprintCrossesRing(Object buildings, Object definition, Object fragment,
+                                  const Ring& ring, bool& valid) {
+    valid = false;
+    // Match the engine's point collision query: translate by the instance position,
+    // then use its indexed inverse yaw matrix and the model's local bounding box.
+    const auto* matrix = buildings + 0x94 + size_t(fragment[0x1c]) * 0xa8;
+    if (!host->readablePtr(matrix, 16 * sizeof(float))) return true;
+    float m[16];
+    std::memcpy(m, matrix, sizeof(m));
+    for (float value : m) if (!std::isfinite(value)) return true;
+    if (std::abs(m[0]*m[0]+m[8]*m[8]-1) > 0.001f ||
+        std::abs(m[2]*m[2]+m[10]*m[10]-1) > 0.001f ||
+        std::abs(m[0]*m[2]+m[8]*m[10]) > 0.001f ||
+        std::abs(m[4]) > 0.001f || std::abs(m[6]) > 0.001f ||
+        std::abs(m[3])+std::abs(m[7])+std::abs(m[11]) > 0.001f || std::abs(m[15]-1) > 0.001f) return true;
+    const auto origin = read<Point>(fragment, 0x10);
+    const double x = double(ring.center.x)-origin.x, y = double(ring.center.y)-origin.y,
+                 z = double(ring.center.z)-origin.z;
+    Ring local;
+    local.center = {static_cast<float>(x*m[0]+y*m[4]+z*m[8]+m[12]), 0,
+                    static_cast<float>(x*m[2]+y*m[6]+z*m[10]+m[14])};
+    local.radius = ring.radius;
+    local.halfWidth = ring.halfWidth;
+    if (!std::isfinite(local.center.x) || !std::isfinite(local.center.z)) return true;
+    bool intersects = false;
+    for (const size_t offset : {size_t(0x58), size_t(0xa0)}) {
+        auto* model = read<Object>(definition, offset);
+        if (!model && offset == 0xa0) continue;
+        if (!model || !host->readablePtr(model, 0x8c)) return true;
+        auto low = read<Point>(model, 0x74), high = read<Point>(model, 0x80);
+        if (definition[0x45f]) { const float oldLow = low.z; low.z = -high.z; high.z = -oldLow; }
+        if (!std::isfinite(low.x) || !std::isfinite(low.z) || !std::isfinite(high.x) ||
+            !std::isfinite(high.z) || low.x > high.x || low.z > high.z) return true;
+        intersects = intersects || boxCrossesRing(low, high, local);
+    }
+    valid = true;
+    return intersects;
+}
+
 bool clearOfBuildings(const Ring& ring) {
     if (!buildingTypeCount || !buildingFragmentCount || !buildingType || !buildingFragment) {
         host->log("[Easy Roundabouts] Ring rejected: building collision API unavailable.");
@@ -461,7 +500,7 @@ bool clearOfBuildings(const Ring& ring) {
     if (!buildings || !host->readablePtr(buildings, sizeof(void*))) return false;
     const unsigned types = buildingTypeCount(buildings);
     if (types > 65536) return false;
-    size_t visited = 0;
+    size_t visited = 0, broadOnly = 0;
     for (unsigned type = 0; type < types; ++type) {
         auto* definition = buildingType(buildings, static_cast<int>(type));
         if (!definition || !host->readablePtr(definition, 0x2325)) return false;
@@ -479,11 +518,18 @@ bool clearOfBuildings(const Ring& ring) {
             if (!std::isfinite(low.x) || !std::isfinite(low.z) || !std::isfinite(high.x) ||
                 !std::isfinite(high.z) || low.x > high.x || low.z > high.z) return false;
             if (boxCrossesRing(low, high, ring)) {
-                host->log("[Easy Roundabouts] Ring rejected: building footprint intersects circumference (type %u, instance %d).", type, i);
-                return false;
+                bool valid = false;
+                if (buildingFootprintCrossesRing(static_cast<Object>(buildings), definition, fragment, ring, valid)) {
+                    host->log("[Easy Roundabouts] Ring rejected: building %s (type %u, instance %d, rotation %u, bounds %.2f/%.2f to %.2f/%.2f).",
+                        valid ? "rotated footprint intersects circumference" : "footprint data unavailable",
+                        type, i, unsigned(fragment[0x1c]), low.x, low.z, high.x, high.z);
+                    return false;
+                }
+                ++broadOnly;
             }
         }
     }
+    if (broadOnly) host->log("[Easy Roundabouts] Cleared %zu broad building overlaps using rotated footprints.", broadOnly);
     return true;
 }
 
@@ -1163,7 +1209,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         }
     }
     info->name = "Easy Roundabouts";
-    info->version = "0.5.6";
+    info->version = "0.5.7";
     return 0;
 }
 

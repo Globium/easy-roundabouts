@@ -32,6 +32,7 @@ Point viewPosition{}, viewLookAt{}, viewUpHint{};
 size_t cameraReads, vectorReads;
 std::array<std::array<unsigned char,0x2330>,2> mockBuildingTypes;
 std::array<std::array<unsigned char,0x118>,4> mockFragments;
+std::array<std::array<unsigned char,0x90>,2> mockBuildingModels;
 unsigned mockTypeCount;
 std::array<int,2> mockFragmentCounts;
 
@@ -196,7 +197,10 @@ void setup() {
     mergeAll = false;
     splits = rebuilds = nativeCalls = 0;
     state = {};
-    mockTypeCount = 0; mockFragmentCounts = {}; mockBuildingTypes = {}; mockFragments = {};
+    mockTypeCount = 0; mockFragmentCounts = {}; mockBuildingTypes = {}; mockFragments = {}; mockBuildingModels = {};
+    std::array<float,16> inverseYaw{};
+    inverseYaw[0] = inverseYaw[5] = inverseYaw[10] = inverseYaw[15] = 1;
+    put(worldMemory.data(), 0x94, inverseYaw);
     state.radius = 35;
     for (const auto offset : {roadPlannerOffset, railPlannerOffset, footpathPlannerOffset})
         put(controllerMemory.data(), offset, manager.data());
@@ -756,6 +760,8 @@ int main() {
     const auto buildingBox = [&](Point low, Point high) {
         mockTypeCount = 1; mockFragmentCounts[0] = 1;
         put(mockFragments[0].data(), 0x20, low); put(mockFragments[0].data(), 0x2c, high);
+        put(mockBuildingTypes[0].data(), 0x58, mockBuildingModels[0].data());
+        put(mockBuildingModels[0].data(), 0x74, low); put(mockBuildingModels[0].data(), 0x80, high);
     };
     buildingBox({44,0,18}, {46,20,22});
     assert(!placeRing(manager.data(), ring, center, 2, 3));
@@ -780,6 +786,38 @@ int main() {
     assert(!clearOfBuildings(ring));
     setup(); buildingBox({46,0,18}, {44,20,22});
     assert(!clearOfBuildings(ring)); // corrupt bounds fail closed
+    setup(); buildingBox({13.9f,0,23.9f}, {86.1f,20,96.1f});
+    put(mockFragments[0].data(), 0x10, Point{50,0,60});
+    put(mockBuildingModels[0].data(), 0x74, Point{-50,0,-1});
+    put(mockBuildingModels[0].data(), 0x80, Point{50,20,1});
+    std::array<float,16> inverseYaw{};
+    const float diagonal = std::sqrt(0.5f);
+    inverseYaw[0] = inverseYaw[2] = inverseYaw[10] = diagonal;
+    inverseYaw[8] = -diagonal; inverseYaw[5] = inverseYaw[15] = 1;
+    put(worldMemory.data(), 0x94 + 0xa8, inverseYaw);
+    mockFragments[0][0x1c] = 1;
+    assert(boxCrossesRing(read<Point>(mockFragments[0].data(),0x20), read<Point>(mockFragments[0].data(),0x2c), ring));
+    assert(clearOfBuildings(ring)); // Empty AABB corner beside a long, rotated building.
+    put(mockFragments[0].data(), 0x10, Point{30,0,40});
+    put(mockFragments[0].data(), 0x20, Point{-6.1f,0,3.9f});
+    put(mockFragments[0].data(), 0x2c, Point{66.1f,20,76.1f});
+    assert(!clearOfBuildings(ring)); // The rotated footprint really crosses the ring.
+    setup(); buildingBox({44,0,18}, {46,20,22});
+    put(mockBuildingModels[0].data(), 0x74, Point{44,0,-22});
+    put(mockBuildingModels[0].data(), 0x80, Point{46,20,-18});
+    mockBuildingTypes[0][0x45f] = 1;
+    assert(!clearOfBuildings(ring)); // Mirrored model Z bounds use native orientation.
+    setup(); buildingBox({44,0,18}, {46,20,22});
+    put(mockBuildingModels[0].data(), 0x74, Point{0,0,0});
+    put(mockBuildingModels[0].data(), 0x80, Point{1,20,1});
+    assert(clearOfBuildings(ring));
+    put(mockBuildingTypes[0].data(), 0xa0, mockBuildingModels[1].data());
+    put(mockBuildingModels[1].data(), 0x74, Point{44,0,18});
+    put(mockBuildingModels[1].data(), 0x80, Point{46,20,22});
+    assert(!clearOfBuildings(ring)); // Preserve the native secondary model collision.
+    put(mockBuildingTypes[0].data(), 0x58, static_cast<Object>(nullptr));
+    assert(!clearOfBuildings(ring)); // Missing collision data still rejects placement.
+
     setup(); buildingFragment = nullptr;
     assert(!placeRing(manager.data(), ring, center, 2, 3) && commits == 0);
     buildingFragment = fragmentStub;
