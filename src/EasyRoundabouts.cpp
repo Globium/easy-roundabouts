@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -13,6 +14,9 @@
 
 namespace {
 constexpr size_t roadToolRva = 0x3d0030;
+constexpr size_t railToolRva = 0x3d4670;
+constexpr size_t footpathToolRva = 0x3d67f0;
+constexpr size_t maxArcSpans = 400;
 constexpr size_t buildRouteRva = 0x4fca80;
 constexpr size_t validateRouteRva = 0x51d0f0;
 constexpr size_t startRouteRva = 0x4fbfd0;
@@ -27,6 +31,9 @@ constexpr size_t mousePressedRva = 0xa54e91;
 constexpr size_t worldPointerRva = 0x9941f0;
 constexpr size_t debugDrawContextRva = 0x9eacd0;
 constexpr size_t roadPlannerOffset = 0xf7a0;
+constexpr size_t railPlannerOffset = 0xf908;
+constexpr size_t footpathPlannerOffset = 0xf968;
+constexpr size_t parallelModeOffset = 0xf600;
 constexpr size_t dragOffset = 0xd2ac;
 constexpr size_t cursorOffset = 0xf6c;
 constexpr size_t validOffset = 0x315;
@@ -43,6 +50,10 @@ constexpr size_t terrainOffset = 0xed8;
 constexpr unsigned char roadToolBytes[] = {
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x7c, 0x24, 0x10,
     0x55, 0x48, 0x8b, 0xec, 0x48, 0x83, 0xec, 0x70
+};
+constexpr unsigned char railToolBytes[] = {
+    0x48, 0x89, 0x5c, 0x24, 0x08, 0x55, 0x48, 0x8b, 0xec, 0x48, 0x83, 0xec, 0x70,
+    0x80, 0xb9, 0xbc, 0x0f, 0x00, 0x00, 0x00
 };
 constexpr unsigned char buildRouteBytes[] = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41,
@@ -61,6 +72,7 @@ constexpr unsigned char rebuildEdgeBytes[] = {0x40, 0x55, 0x53, 0x56, 0x57, 0x48
 constexpr unsigned char refreshNodeBytes[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x48, 0x08, 0x55, 0x41, 0x55};
 
 struct Point { float x, y, z; };
+struct LabelBasis { Point right{1,0,0}; Point up{0,0,1}; };
 struct Sample { Point position, tangent; };
 static_assert(sizeof(Sample) == 24);
 struct SampleList { const Sample* begin; const Sample* end; const Sample* capacity; };
@@ -76,7 +88,16 @@ using RemoveEdge = void (*)(unsigned char*, unsigned char*, uint8_t, int, uint8_
 using SplitEdge = void (*)(unsigned char*, int, int, unsigned char*);
 using RebuildEdge = void (*)(unsigned char*, unsigned char*, uint8_t, uint8_t, void*);
 using RefreshNode = void (*)(unsigned char*, unsigned char*);
+using RenderCamera = void* (*)(void*);
+using CameraVector = Point* (*)(void*, Point*);
+using BuildingTypeCount = unsigned (*)(void*);
+using BuildingFragmentCount = int (*)(void*, int);
+using BuildingType = unsigned char* (*)(void*, int);
+using BuildingFragment = unsigned char* (*)(void*, int, int);
 using DrawLine = void (*)(void*, const Point*, const Point*, uint32_t, void*);
+struct Point2 { float x, y; };
+using TerrainSize = Point2* (*)(void*, Point2*);
+using TerrainResolution = int (*)(void*);
 using TerrainHeight = float (*)(void*, const Point*);
 using InputAxis = float (*)(void*, char*, int*, float, float);
 using RefreshInput = void (*)(void*, HWND, void*);
@@ -85,6 +106,8 @@ using EndPanelDraw = void (*)(void*);
 
 const TsmHost* host = nullptr;
 RoadTool nativeRoadTool = nullptr;
+RoadTool nativeRailTool = nullptr;
+RoadTool nativeFootpathTool = nullptr;
 BuildRoute nativeBuildRoute = nullptr;
 ValidateRoute nativeValidateRoute = nullptr;
 StartRoute nativeStartRoute = nullptr;
@@ -95,7 +118,17 @@ SplitEdge nativeSplitEdge = nullptr;
 RebuildEdge nativeRebuildEdge = nullptr;
 RefreshNode nativeRefreshNode = nullptr;
 DrawLine nativeDrawLine = nullptr;
+RenderCamera renderCamera = nullptr;
+CameraVector cameraPosition = nullptr;
+CameraVector cameraLookAt = nullptr;
+CameraVector cameraUp = nullptr;
+BuildingTypeCount buildingTypeCount = nullptr;
+BuildingFragmentCount buildingFragmentCount = nullptr;
+BuildingType buildingType = nullptr;
+BuildingFragment buildingFragment = nullptr;
 TerrainHeight terrainHeight = nullptr;
+TerrainSize terrainSize = nullptr;
+TerrainResolution terrainResolution = nullptr;
 InputAxis nativeInputAxis = nullptr;
 RefreshInput previousRefresh = nullptr;
 InputButton nativeButtonDown = nullptr;
@@ -103,16 +136,48 @@ InputButton nativeButtonPress = nullptr;
 EndPanelDraw nativeEndPanelDraw = nullptr;
 void** axisSlot = nullptr;
 
+enum class Network { Road, Rail, Footpath };
+
 struct ToolState {
+    Network network = Network::Road;
     bool enabled = false;
     bool pressHandled = false;
     bool swallowRelease = false;
     float radius = 35.0f;
+    int radiusTick = 20;
+    float gridCell = 0;
     float wheelSteps = 0;
     unsigned char* planner = nullptr;
+    unsigned char* controller = nullptr;
     ULONGLONG updated = 0;
 };
 thread_local ToolState state;
+thread_local int roadRadiusTicks = 20;
+thread_local int railRadiusTicks = 75;
+thread_local int footpathRadiusTicks = 10;
+
+int& rememberedRadius(Network network) {
+    if (network == Network::Rail) return railRadiusTicks;
+    if (network == Network::Footpath) return footpathRadiusTicks;
+    return roadRadiusTicks;
+}
+
+// Parallel Footpaths reads the native F4 flag inside its route and input hooks.
+// Suppress it only for our calls, preserving the user's setting on every exit.
+struct ScopedParallelPause {
+    unsigned char* flag = nullptr;
+    unsigned char saved = 0;
+    explicit ScopedParallelPause(unsigned char* controller) {
+        if (controller && host->readablePtr(controller + parallelModeOffset, 1)) {
+            flag = controller + parallelModeOffset;
+            saved = *flag;
+            *flag = 0;
+        }
+    }
+    ~ScopedParallelPause() { if (flag) *flag = saved; }
+    ScopedParallelPause(const ScopedParallelPause&) = delete;
+    ScopedParallelPause& operator=(const ScopedParallelPause&) = delete;
+};
 
 struct ActivationBinding {
     unsigned modifiers = 1;
@@ -214,10 +279,21 @@ bool swapAxis(InputAxis expected, InputAxis replacement) {
     return result == expectedPtr;
 }
 
+volatile LONG footpathHookAttempted = 0;
+void installFootpathHookOnce();
+
 void refreshInput(void* input, HWND window, void* timer) {
+    // All plugin Start callbacks have finished before the first input frame.
+    // This keeps chaining safe even when EasyRoundabouts sorts before ParallelFootpaths.
+    installFootpathHookOnce();
     // Release our slot before the other input hooks choose who owns this frame.
     swapAxis(filteredAxis, nativeInputAxis);
-    previousRefresh(input, window, timer);
+    {
+        const bool ownFootpath = state.network == Network::Footpath && state.enabled &&
+            GetTickCount64() - state.updated <= 150 && activationDown();
+        ScopedParallelPause pause(ownFootpath ? state.controller : nullptr);
+        previousRefresh(input, window, timer);
+    }
     if (!state.enabled || GetTickCount64() - state.updated > 150 || !activationDown()) return;
     if (!swapAxis(nativeInputAxis, filteredAxis)) return;
     char zoom[] = "ZOOM";
@@ -242,11 +318,40 @@ bool readNode(const unsigned char* planner, size_t field, Point& point) {
     return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
 }
 
+float gridSpacing(void* terrain) {
+    if (!terrainSize || !terrainResolution) return 0;
+    Point2 size{};
+    terrainSize(terrain, &size);
+    const int resolution = terrainResolution(terrain);
+    if (resolution < 2 || !std::isfinite(size.x) || !std::isfinite(size.y) ||
+        size.x <= 0 || std::abs(size.x - size.y) > 0.01f) return 0;
+    const float spacing = size.x / static_cast<float>(resolution);
+    return spacing >= 1 && spacing <= 100 ? spacing : 0;
+}
+
+bool updateRadius(ToolState& tool, float grid, Network network, float wheel) {
+    if (!std::isfinite(grid) || grid <= 0 || !std::isfinite(wheel)) return false;
+    // Wheel movement is a fifth of a cell. Pedestrians also allow the proven 1.2G radius.
+    const double minimum = network == Network::Rail ? 50.0 : 15.0;
+    const int low = network == Network::Footpath
+        ? std::max(6, static_cast<int>(std::ceil(5.0 / grid * 5)))
+        : static_cast<int>(std::ceil(minimum / grid)) * 5;
+    const int high = static_cast<int>(std::floor((network == Network::Rail ? 500.0 : 100.0) / grid)) * 5;
+    if (low > high) return false;
+    const int steps = static_cast<int>(std::clamp(std::round(wheel), -10000.0f, 10000.0f));
+    tool.radiusTick = std::clamp(tool.radiusTick + steps, low, high);
+    tool.gridCell = grid;
+    tool.radius = static_cast<float>(static_cast<double>(tool.radiusTick) * grid / 5.0);
+    return true;
+}
+
 struct Ring {
-    std::array<Point, 4 * 80> points{};
+    std::array<Point, 4 * maxArcSpans> points{};
     size_t spans = 0;
     Point center{};
     float radius = 0;
+    float halfWidth = 3.5f;
+    float gridCell = 0;
 };
 
 struct Preview {
@@ -260,11 +365,12 @@ Preview preview;
 
 bool makeRing(Point center, float radius, void* terrain, Ring& ring) {
     if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
-        !std::isfinite(radius) || radius < 15.0f || radius > 100.0f) return false;
+        !std::isfinite(radius) || radius < 5.0f || radius > 500.0f) return false;
     constexpr float halfPi = 1.57079632679f;
     ring.center = center;
     ring.radius = radius;
     ring.spans = static_cast<size_t>(std::ceil(radius * halfPi / 2.0f));
+    if (ring.spans > maxArcSpans) return false;
     for (size_t i = 0; i < ring.spans * 4; ++i) {
         const float angle = halfPi * static_cast<float>(i) / static_cast<float>(ring.spans);
         Point point{center.x + radius * std::cos(angle), center.y, center.z + radius * std::sin(angle)};
@@ -333,6 +439,54 @@ bool clearOfExistingRoads(const EdgeList& edges, const Point& center, float radi
     return true;
 }
 
+bool boxCrossesRing(const Point& low, const Point& high, const Ring& ring) {
+    const double nearX = std::max({double(low.x-ring.center.x), 0.0, double(ring.center.x-high.x)});
+    const double nearZ = std::max({double(low.z-ring.center.z), 0.0, double(ring.center.z-high.z)});
+    const double farX = std::max(std::abs(double(low.x)-ring.center.x), std::abs(double(high.x)-ring.center.x));
+    const double farZ = std::max(std::abs(double(low.z)-ring.center.z), std::abs(double(high.z)-ring.center.z));
+    // Include the road/track half-width and a margin for native endpoint tolerances.
+    const double outer = ring.radius + ring.halfWidth + 1.0;
+    const double inner = std::max(0.0, double(ring.radius-ring.halfWidth-1.0f));
+    return nearX*nearX + nearZ*nearZ <= outer*outer && farX*farX + farZ*farZ >= inner*inner;
+}
+
+bool clearOfBuildings(const Ring& ring) {
+    if (!buildingTypeCount || !buildingFragmentCount || !buildingType || !buildingFragment) {
+        host->log("[Easy Roundabouts] Ring rejected: building collision API unavailable.");
+        return false;
+    }
+    const auto* world = read<const unsigned char*>(host->exeBase, worldPointerRva);
+    if (!world || !host->readablePtr(world + 0xff8, sizeof(void*))) return false;
+    auto* buildings = read<void*>(world, 0xff8);
+    if (!buildings || !host->readablePtr(buildings, sizeof(void*))) return false;
+    const unsigned types = buildingTypeCount(buildings);
+    if (types > 65536) return false;
+    size_t visited = 0;
+    for (unsigned type = 0; type < types; ++type) {
+        auto* definition = buildingType(buildings, static_cast<int>(type));
+        if (!definition || !host->readablePtr(definition, 0x2325)) return false;
+        // This is the same non-collidable-type flag used by Collision2DBBox.
+        if (definition[0x2324]) continue;
+        const int count = buildingFragmentCount(buildings, static_cast<int>(type));
+        if (count < 0 || visited + static_cast<size_t>(count) > 4'000'000) return false;
+        visited += static_cast<size_t>(count);
+        for (int i = 0; i < count; ++i) {
+            auto* fragment = buildingFragment(buildings, static_cast<int>(type), i);
+            if (!fragment || !host->readablePtr(fragment, 0x55)) return false;
+            if (fragment[0x54] == 1) continue; // deleted instance, as in the native query
+            const auto low = read<Point>(fragment, 0x20);
+            const auto high = read<Point>(fragment, 0x2c);
+            if (!std::isfinite(low.x) || !std::isfinite(low.z) || !std::isfinite(high.x) ||
+                !std::isfinite(high.z) || low.x > high.x || low.z > high.z) return false;
+            if (boxCrossesRing(low, high, ring)) {
+                host->log("[Easy Roundabouts] Ring rejected: building footprint intersects circumference (type %u, instance %d).", type, i);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void drawRing(const Ring& ring, const Point& cursor) {
     if (!nativeDrawLine) return;
     void* context = host->exeBase + debugDrawContextRva;
@@ -343,7 +497,7 @@ void drawRing(const Ring& ring, const Point& cursor) {
         a.y += 0.35f;
         b.y += 0.35f;
         nativeDrawLine(context, &a, &b, 0xff38e9fd, nullptr);
-        for (float side : {-3.5f, 3.5f}) {
+        for (float side : {-ring.halfWidth, ring.halfWidth}) {
             alignas(16) Point innerA = a;
             alignas(16) Point innerB = b;
             innerA.x += side * (a.x - ring.center.x) / ring.radius;
@@ -382,19 +536,113 @@ void publishPreview(const Ring& ring, const Point& cursor) {
     ReleaseSRWLockExclusive(&previewLock);
 }
 
+void diameterLabel(const Ring& ring, wchar_t* buffer, size_t count) {
+    if (!(ring.gridCell > 0)) { if (count) buffer[0] = 0; return; }
+    const double cells = 2.0 * ring.radius / ring.gridCell;
+    const bool whole = std::abs(cells - std::round(cells)) < 0.0001;
+    std::swprintf(buffer, count, whole ? L"%.0f" : L"%.1f", cells);
+}
+
+bool cameraBasis(const Point& position, const Point& lookAt, const Point& upHint, LabelBasis& basis) {
+    const auto normalize = [](Point& p) {
+        const double length = std::sqrt(double(p.x)*p.x + double(p.y)*p.y + double(p.z)*p.z);
+        if (!std::isfinite(length) || length < 0.001) return false;
+        p.x /= length; p.y /= length; p.z /= length;
+        return true;
+    };
+    const auto cross = [](const Point& a, const Point& b) {
+        return Point{a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x};
+    };
+    Point forward{lookAt.x-position.x, lookAt.y-position.y, lookAt.z-position.z};
+    Point up = upHint;
+    if (!normalize(forward) || !normalize(up)) return false;
+    // The renderer uses a left-handed view: screen right = up cross forward.
+    Point right = cross(up, forward);
+    if (!normalize(right)) return false;
+    up = cross(forward, right);
+    if (!normalize(up)) return false;
+    basis = {right, up};
+    return true;
+}
+
+LabelBasis labelCameraBasis() {
+    LabelBasis basis;
+    if (!renderCamera || !cameraPosition || !cameraLookAt || !cameraUp) return basis;
+    auto* camera = renderCamera(host->exeBase + debugDrawContextRva);
+    if (!camera || !host->readablePtr(camera, sizeof(void*))) return basis;
+    alignas(16) Point position{}, lookAt{}, up{};
+    cameraPosition(camera, &position);
+    cameraLookAt(camera, &lookAt);
+    cameraUp(camera, &up);
+    cameraBasis(position, lookAt, up, basis);
+    return basis;
+}
+
+Point labelPoint(const Point& anchor, const LabelBasis& basis, float x, float y) {
+    return {anchor.x + basis.right.x*x + basis.up.x*y,
+            anchor.y + basis.right.y*x + basis.up.y*y,
+            anchor.z + basis.right.z*x + basis.up.z*y};
+}
+
+void drawDiameter(const Ring& ring) {
+    if (!nativeDrawLine || !(ring.gridCell > 0)) return;
+    const auto* world = read<const unsigned char*>(host->exeBase, worldPointerRva);
+    if (!world || !host->readablePtr(world + terrainOffset, sizeof(void*))) return;
+    auto* terrain = read<void*>(world, terrainOffset);
+    if (!terrain) return;
+    // Keep the glyph plane aligned with the camera, independently of terrain and compass heading.
+    const LabelBasis basis = labelCameraBasis();
+    Point anchor = ring.center;
+    if (!ground(anchor, terrain)) return;
+    anchor.y += 0.8f;
+    const float height = std::clamp(ring.radius * 0.08f, 2.0f, 10.0f);
+    const auto line = [&](float x1, float y1, float x2, float y2, float origin, float baseline) {
+        alignas(16) Point a = labelPoint(anchor, basis, origin + x1 * height, baseline + y1 * height);
+        alignas(16) Point b = labelPoint(anchor, basis, origin + x2 * height, baseline + y2 * height);
+        nativeDrawLine(host->exeBase + debugDrawContextRva, &a, &b, 0xffffff40, nullptr);
+    };
+    const auto text = [&](const wchar_t* value, float baseline) {
+        const size_t length = std::wcslen(value);
+        float x = -(static_cast<float>(length) * 0.8f - 0.2f) * height / 2;
+        constexpr float segments[7][4] = {
+            {0,1,0.6f,1}, {0.6f,1,0.6f,0.5f}, {0.6f,0.5f,0.6f,0},
+            {0,0,0.6f,0}, {0,0.5f,0,0}, {0,1,0,0.5f}, {0,0.5f,0.6f,0.5f}
+        };
+        constexpr unsigned digits[10] = {0x3f,0x06,0x5b,0x4f,0x66,0x6d,0x7d,0x07,0x7f,0x6f};
+        for (const auto* ch = value; *ch; ++ch, x += 0.8f * height) {
+            const auto stroke = [&](float a, float b, float c, float d) { line(a,b,c,d,x,baseline); };
+            if (*ch >= L'0' && *ch <= L'9') {
+                const auto mask = digits[*ch - L'0'];
+                for (unsigned i = 0; i < 7; ++i) if (mask & (1u << i))
+                    stroke(segments[i][0], segments[i][1], segments[i][2], segments[i][3]);
+            } else if (*ch == L'.') {
+                stroke(0.25f,0,0.35f,0); stroke(0.3f,0,0.3f,0.1f);
+            }
+        }
+    };
+    wchar_t label[96]{};
+    diameterLabel(ring, label, std::size(label));
+    text(label, height * 1.5f);
+}
+
 void endPanelDraw(void* panel) {
-    nativeEndPanelDraw(panel);
-    // DebugDrawLine renders immediately. Draw after the UI batch is flushed,
-    // rather than during construction updates that precede the world render.
-    if (!activationDown()) return;
     Preview snapshot;
-    AcquireSRWLockShared(&previewLock);
-    snapshot = preview;
-    ReleaseSRWLockShared(&previewLock);
+    bool render = false;
     static thread_local uint64_t renderedSerial = 0;
-    if (!snapshot.serial || snapshot.serial == renderedSerial || GetTickCount64() - snapshot.updated > 150) return;
-    renderedSerial = snapshot.serial;
-    drawRing(snapshot.ring, snapshot.cursor);
+    if (activationDown()) {
+        AcquireSRWLockShared(&previewLock);
+        snapshot = preview;
+        ReleaseSRWLockShared(&previewLock);
+        render = snapshot.serial && snapshot.serial != renderedSerial &&
+                 GetTickCount64() - snapshot.updated <= 150;
+    }
+    nativeEndPanelDraw(panel);
+    if (render) {
+        renderedSerial = snapshot.serial;
+        drawRing(snapshot.ring, snapshot.cursor);
+        // Diameter strokes share the outline render stage and need no UI font.
+        drawDiameter(snapshot.ring);
+    }
 }
 
 bool prepareArc(Object planner, const Ring& ring, size_t arc, int kind, int surface,
@@ -406,7 +654,7 @@ bool prepareArc(Object planner, const Ring& ring, size_t arc, int kind, int surf
     nativeResetPreview(planner, planner + 0x408);
     const Point direction{};
     nativeStartRoute(planner, &start, 0, 0, -20, startNode, &direction);
-    std::array<Sample, 80> samples{};
+    std::array<Sample, maxArcSpans> samples{};
     for (size_t i = 1; i < ring.spans; ++i) samples[i - 1].position = ring.points[first + i];
     const SampleList list{samples.data(), samples.data() + ring.spans - 1, samples.data() + ring.spans - 1};
     nativeBuildRoute(planner, &end, kind, surface, 0, 0, 0, &list, 0, 0);
@@ -505,7 +753,7 @@ bool ringTopology(const std::vector<Object>& edges, const Point& start, const Po
 bool rollback(Object planner, const Baseline& baseline) {
     std::vector<Object> live;
     if (!collectNewEdges(planner, baseline, live)) {
-        host->log("[Roundabout Arc] Road list changed unexpectedly; automatic rollback stopped.");
+        host->log("[Easy Roundabouts] Road list changed unexpectedly; automatic rollback stopped.");
         return false;
     }
     size_t count = 0;
@@ -516,7 +764,7 @@ bool rollback(Object planner, const Baseline& baseline) {
         nativeRemoveEdge(planner, edge, 1, -1, 1);
         if (!collectNewEdges(planner, baseline, live) || live.size() >= before) break;
     }
-    host->log("[Roundabout Arc] Rollback: %zu new edges remain.", live.size());
+    host->log("[Easy Roundabouts] Rollback: %zu new edges remain.", live.size());
     return live.empty();
 }
 
@@ -538,13 +786,13 @@ bool splitOpenRing(Object planner, const Baseline& baseline, std::vector<Object>
     nativeResetPreview(planner, planner + 0x408);
     nativeSplitEdge(planner, edgeIndex, sampleIndex, nullptr);
     if (!collectNewEdges(planner, baseline, added) || added.size() < 2) return false;
-    host->log("[Roundabout Arc] Preserved an intermediate node before closing (%zu edges).", added.size());
+    host->log("[Easy Roundabouts] Preserved an intermediate node before closing (%zu edges).", added.size());
     return true;
 }
 
 bool smoothSamples(const Point& start, const Point& end, const Point& center, float radius,
                    const Sample* samples, size_t count, void* terrain, std::vector<Point>& positions) {
-    if (!samples || count < 2 || count > 8192 || radius < 15 || !std::isfinite(radius)) return false;
+    if (!samples || count < 2 || count > 8192 || radius < 5 || !std::isfinite(radius)) return false;
     constexpr double tau = 6.283185307179586;
     const auto angleOf = [&](const Point& point) {
         return std::atan2(static_cast<double>(point.z) - center.z, static_cast<double>(point.x) - center.x);
@@ -615,22 +863,41 @@ bool smoothRing(Object planner, const std::vector<Object>& edges, const Ring& ri
     }
     for (auto* node : nodes) nativeRefreshNode(planner, node);
     for (auto& repair : repairs) nativeRebuildEdge(planner, repair.edge, 0, 1, nullptr);
-    host->log("[Roundabout Arc] Resampled %zu edges on the circle and rebuilt road geometry.", repairs.size());
+    host->log("[Easy Roundabouts] Resampled %zu edges on the circle and rebuilt road geometry.", repairs.size());
     return true;
 }
 
-bool placeRing(Object planner, const Ring& ring, const Point& center, int kind, int surface) {
+bool clearOfOtherNetworks(Object controller, Object selectedPlanner, const Ring& ring) {
+    if (!controller) return true; // Geometry-only callers have no tool controller.
+    for (const auto offset : {roadPlannerOffset, railPlannerOffset, footpathPlannerOffset}) {
+        if (!host->readablePtr(controller + offset, sizeof(Object))) return false;
+        auto* other = read<Object>(controller, offset);
+        if (!other || other == selectedPlanner) continue;
+        EdgeList edges;
+        if (!getEdges(other, edges) || !clearOfExistingRoads(edges, ring.center, ring.radius)) {
+            const char* network = offset == roadPlannerOffset ? "road" : offset == railPlannerOffset ? "railway" : "footpath";
+            host->log("[Easy Roundabouts] Ring rejected: existing %s near circumference.", network);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool placeRing(Object planner, const Ring& ring, const Point& center, int kind, int surface,
+               Object controller = nullptr) {
+    if (!clearOfOtherNetworks(controller, planner, ring)) return false;
     EdgeList initial;
     if (!getEdges(planner, initial) || !clearOfExistingRoads(initial, center, state.radius)) {
-        host->log("[Roundabout Arc] Ring rejected: existing road near circumference.");
+        host->log("[Easy Roundabouts] Ring rejected: existing road near circumference.");
         return false;
     }
+    if (!clearOfBuildings(ring)) return false;
     Baseline baseline;
     for (auto it = initial.begin; it != initial.end; ++it) baseline.insert(*it);
     clearHover();
     for (size_t arc = 0; arc < 4; ++arc) {
         if (!prepareArc(planner, ring, arc, kind, surface, nullptr, nullptr)) {
-            host->log("[Roundabout Arc] Ring rejected during preflight at arc %zu/4 (%d/%d).",
+            host->log("[Easy Roundabouts] Ring rejected during preflight at arc %zu/4 (%d/%d).",
                       arc + 1, read<int>(planner, 0x318), read<int>(planner, 0x31c));
             nativeResetPreview(planner, planner + 0x408);
             return false;
@@ -645,11 +912,11 @@ bool placeRing(Object planner, const Ring& ring, const Point& center, int kind, 
         const bool closes = committed == 3;
         if (closes && (!splitOpenRing(planner, baseline, added) ||
             !ringTopology(added, ring.points[0], ring.points[3 * ring.spans], false, firstNode, previousNode))) {
-            host->log("[Roundabout Arc] Could not preserve an intermediate node before closure.");
+            host->log("[Easy Roundabouts] Could not preserve an intermediate node before closure.");
             break;
         }
         if (!prepareArc(planner, ring, committed, kind, surface, previousNode, closes ? firstNode : nullptr)) {
-            host->log("[Roundabout Arc] Arc %zu/4 rejected before commit (%d/%d, attached %u/%u).",
+            host->log("[Easy Roundabouts] Arc %zu/4 rejected before commit (%d/%d, attached %u/%u).",
                       committed + 1, read<int>(planner, 0x318), read<int>(planner, 0x31c),
                       unsigned(planner[startAttachedOffset]), unsigned(planner[endAttachedOffset]));
             break;
@@ -658,28 +925,28 @@ bool placeRing(Object planner, const Ring& ring, const Point& center, int kind, 
         const auto& to = ring.points[((committed + 1) % 4) * ring.spans];
         if (!collectNewEdges(planner, baseline, added) ||
             !ringTopology(added, ring.points[0], to, closes, firstNode, previousNode)) {
-            host->log("[Roundabout Arc] Arc %zu/4 did not yield the expected road graph (%zu active edges).",
+            host->log("[Easy Roundabouts] Arc %zu/4 did not yield the expected road graph (%zu active edges).",
                       committed + 1, added.size());
             for (auto* edge : added) {
                 Point a, b;
                 if (!pointOf(read<Object>(edge, edgeStartOffset), a) ||
                     !pointOf(read<Object>(edge, edgeEndOffset), b)) continue;
-                host->log("[Roundabout Arc]   edge (%.2f, %.2f, %.2f) -> (%.2f, %.2f, %.2f)",
+                host->log("[Easy Roundabouts]   edge (%.2f, %.2f, %.2f) -> (%.2f, %.2f, %.2f)",
                           a.x, a.y, a.z, b.x, b.y, b.z);
             }
             break;
         }
-        host->log("[Roundabout Arc] Arc %zu/4 connected (%zu active edges).", committed + 1, added.size());
+        host->log("[Easy Roundabouts] Arc %zu/4 connected (%zu active edges).", committed + 1, added.size());
     }
     nativeResetPreview(planner, planner + 0x408);
     if (committed == 4 && !smoothRing(planner, added, ring)) {
-        host->log("[Roundabout Arc] Could not normalize final road geometry; reverting placement.");
+        host->log("[Easy Roundabouts] Could not normalize final road geometry; reverting placement.");
         rollback(planner, baseline);
         clearHover();
         return false;
     }
     if (committed == 4) {
-        host->log("[Roundabout Arc] Closed ring placed at (%.1f, %.1f), radius %.0f m.",
+        host->log("[Easy Roundabouts] Closed ring placed at (%.1f, %.1f), radius %.0f m.",
                   center.x, center.z, state.radius);
     } else {
         rollback(planner, baseline);
@@ -694,7 +961,20 @@ bool supportsGroundRoad(int kind) {
     return (kind >= -1 && kind <= 4) || kind == 8;
 }
 
-void roadTool(Object controller, int kind, int surface) {
+bool supportsGroundRail(int kind, int surface) {
+    // Dispatcher: wood, concrete, electrified concrete, electrified wood.
+    return (surface == 0 && kind >= 0 && kind <= 2) || (kind == 0 && surface == 1);
+}
+
+bool supportsGroundFootpath(int kind, int surface) {
+    return (surface == 0 && kind >= -1 && kind <= 2) ||
+           (surface == 1 && (kind == 1 || kind == 2));
+}
+
+void networkTool(Object controller, int kind, int surface, Network network) {
+    const bool railway = network == Network::Rail;
+    const bool footpath = network == Network::Footpath;
+    const auto originalTool = footpath ? nativeFootpathTool : railway ? nativeRailTool : nativeRoadTool;
     const auto now = GetTickCount64();
     const bool chord = activationDown();
     const bool held = host->exeBase[mouseHeldRva] != 0;
@@ -704,42 +984,45 @@ void roadTool(Object controller, int kind, int surface) {
         state.wheelSteps = 0;
         if (!held) state.swallowRelease = false;
     };
-    if (!supportsGroundRoad(kind) || controller[0xfbc] || controller[0xfbe] || controller[0xfc3] || controller[dragOffset]) {
+    if (!(footpath ? supportsGroundFootpath(kind, surface) : railway ? supportsGroundRail(kind, surface) : supportsGroundRoad(kind)) || controller[0xfbc] || controller[0xfbe] || controller[0xfc3] || controller[dragOffset]) {
         if (state.swallowRelease) finishCapturedClick();
         else {
             state.enabled = false;
-            nativeRoadTool(controller, kind, surface);
+            originalTool(controller, kind, surface);
         }
         return;
     }
-    auto* planner = read<Object>(controller, roadPlannerOffset);
+    auto* planner = read<Object>(controller, footpath ? footpathPlannerOffset : railway ? railPlannerOffset : roadPlannerOffset);
     if (!planner || !host->readablePtr(planner, endAttachedOffset + 1)) {
         if (state.swallowRelease) finishCapturedClick();
         else {
             state.enabled = false;
-            nativeRoadTool(controller, kind, surface);
+            originalTool(controller, kind, surface);
         }
         return;
     }
-    if (state.planner != planner || now - state.updated > 500) {
+    if (state.planner != planner || state.network != network || now - state.updated > 500) {
         const bool captured = state.swallowRelease;
-        const float radius = state.radius;
+        if (state.planner) rememberedRadius(state.network) = state.radiusTick;
+        const int radiusTick = rememberedRadius(network);
         state = {};
-        state.radius = radius;
+        state.radiusTick = radiusTick;
         state.planner = planner;
         state.swallowRelease = captured;
     }
+    state.network = network;
+    state.controller = controller;
     state.updated = now;
     state.enabled = chord && !keyDown(VK_ESCAPE) && !keyDown(VK_RBUTTON);
     if (!state.enabled) {
         state.wheelSteps = 0;
         state.pressHandled = pressed;
         if (state.swallowRelease) finishCapturedClick();
-        else nativeRoadTool(controller, kind, surface);
+        else originalTool(controller, kind, surface);
         return;
     }
     if (!held && !pressed) state.swallowRelease = false;
-    if (state.wheelSteps) state.radius = std::clamp(state.radius + state.wheelSteps * 2.0f, 15.0f, 100.0f);
+    const float wheel = state.wheelSteps;
     state.wheelSteps = 0;
     const bool place = pressed && !state.pressHandled && !state.swallowRelease;
     state.pressHandled = pressed;
@@ -749,11 +1032,48 @@ void roadTool(Object controller, int kind, int surface) {
     if (!world || !host->readablePtr(world + terrainOffset, sizeof(void*))) return;
     auto* terrain = read<void*>(world, terrainOffset);
     if (!terrain || !host->readablePtr(terrain, sizeof(void*))) return;
+    if (!updateRadius(state, gridSpacing(terrain), network, wheel)) return;
     const auto center = read<Point>(controller, cursorOffset);
     Ring ring;
     if (!makeRing(center, state.radius, terrain, ring)) return;
+    ring.halfWidth = footpath ? 1.0f : railway ? 1.5f : 3.5f;
+    ring.gridCell = state.gridCell;
     publishPreview(ring, center);
-    if (place) placeRing(planner, ring, center, kind, surface);
+    if (place) {
+        host->log("[Easy Roundabouts] Requested %s ring: kind %d, surface %d, radius %.0f m.",
+                  footpath ? "footpath" : railway ? "railway" : "road", kind, surface, state.radius);
+        ScopedParallelPause pause(footpath ? controller : nullptr);
+        placeRing(planner, ring, center, kind, surface, controller);
+    }
+}
+void roadTool(Object controller, int kind, int surface) { networkTool(controller, kind, surface, Network::Road); }
+void railTool(Object controller, int kind, int surface) { networkTool(controller, kind, surface, Network::Rail); }
+void footpathTool(Object controller, int kind, int surface) { networkTool(controller, kind, surface, Network::Footpath); }
+
+// The loader's absolute FF25 jump is position independent. Copying all 14 bytes
+// into a trampoline safely delegates to an earlier plugin's tool hook.
+size_t footpathHookSize(const unsigned char* target) {
+    if (!std::memcmp(target, railToolBytes, sizeof(railToolBytes))) return sizeof(railToolBytes);
+    constexpr unsigned char jump[] = {0xff, 0x25, 0, 0, 0, 0};
+    if (std::memcmp(target, jump, sizeof(jump))) return 0;
+    uintptr_t destination = 0;
+    std::memcpy(&destination, target + sizeof(jump), sizeof(destination));
+    return destination && host->readablePtr(reinterpret_cast<void*>(destination), 1) ? 14 : 0;
+}
+void installFootpathHookOnce() {
+    if (InterlockedCompareExchange(&footpathHookAttempted, 1, 0) != 0) return;
+    void* original = nullptr;
+    auto* footpathEntry = host->exeBase + footpathToolRva;
+    const auto footpathBytes = footpathHookSize(footpathEntry);
+    std::array<unsigned char, sizeof(railToolBytes)> expectedFootpath{};
+    if (footpathBytes) std::memcpy(expectedFootpath.data(), footpathEntry, footpathBytes);
+    if (footpathBytes && host->installInlineHook(footpathEntry, reinterpret_cast<void*>(&footpathTool), &original,
+            expectedFootpath.data(), footpathBytes, "EasyRoundabouts.FootpathTool")) {
+        nativeFootpathTool = reinterpret_cast<RoadTool>(original);
+        host->log("[Easy Roundabouts] Footpath hook installed%s.", footpathBytes == 14 ? " (chained)" : "");
+    } else {
+        host->log("[Easy Roundabouts] Footpath hook unavailable; road and rail rings remain enabled.");
+    }
 }
 } // namespace
 
@@ -770,6 +1090,8 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
     if (pe->Signature != IMAGE_NT_SIGNATURE || pe->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
         pe->FileHeader.TimeDateStamp != 0x6a8d4087 ||
         std::memcmp(api->exeBase + roadToolRva, roadToolBytes, sizeof(roadToolBytes)) ||
+        std::memcmp(api->exeBase + railToolRva, railToolBytes, sizeof(railToolBytes)) ||
+        std::memcmp(api->exeBase + footpathToolRva, railToolBytes, sizeof(railToolBytes)) ||
         std::memcmp(api->exeBase + buildRouteRva, buildRouteBytes, sizeof(buildRouteBytes)) ||
         std::memcmp(api->exeBase + validateRouteRva, validateRouteBytes, sizeof(validateRouteBytes)) ||
         std::memcmp(api->exeBase + startRouteRva, startRouteBytes, sizeof(startRouteBytes)) ||
@@ -779,28 +1101,54 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         std::memcmp(api->exeBase + splitEdgeRva, splitEdgeBytes, sizeof(splitEdgeBytes)) ||
         std::memcmp(api->exeBase + rebuildEdgeRva, rebuildEdgeBytes, sizeof(rebuildEdgeBytes)) ||
         std::memcmp(api->exeBase + refreshNodeRva, refreshNodeBytes, sizeof(refreshNodeBytes))) {
-        api->log("[Roundabout Arc] Unsupported executable. Expected Steam build 24922914.");
+        api->log("[Easy Roundabouts] Unsupported executable. Expected Steam build 24922914.");
         return 1;
     }
     auto** height = api->findIatSlot(api->exeModule, "C3DDLL64.dll",
                                   "?CollisionTerrainHeightOverPoint@C3D_TERRAIN@@QEAAMVC3DVECTOR3@@@Z");
     if (!height || !*height) return 1;
     terrainHeight = reinterpret_cast<TerrainHeight>(*height);
+    auto** size = api->findIatSlot(api->exeModule, "C3DDLL64.dll",
+                                 "?GetTerrainSize@C3D_TERRAIN@@QEAA?AVC3DVECTOR2@@XZ");
+    auto** resolution = api->findIatSlot(api->exeModule, "C3DDLL64.dll",
+                                       "?GetHeightmapSizeX@C3D_TERRAIN@@QEAAHXZ");
+    if (!size || !*size || !resolution || !*resolution) return 1;
+    terrainSize = reinterpret_cast<TerrainSize>(*size);
+    terrainResolution = reinterpret_cast<TerrainResolution>(*resolution);
     auto** draw = api->findIatSlot(api->exeModule, "C3DDLL64.dll",
         "?DebugDrawLine@C3D_MIDDLEPOINT@@QEAAXVC3DVECTOR3@@0KPEAVC3DMATRIX@@@Z");
     if (draw) nativeDrawLine = reinterpret_cast<DrawLine>(*draw);
+    if (api->engineModule) {
+        const auto engine = reinterpret_cast<HMODULE>(api->engineModule);
+        renderCamera = reinterpret_cast<RenderCamera>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?RenderingGetCamera@C3D_MIDDLEPOINT@@QEAAPEAVC3D_CAMERA@@XZ")));
+        cameraPosition = reinterpret_cast<CameraVector>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?ViewGetPosition@C3D_CAMERA@@QEAA?AVC3DVECTOR3@@XZ")));
+        cameraLookAt = reinterpret_cast<CameraVector>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?ViewGetLookAt@C3D_CAMERA@@QEAA?AVC3DVECTOR3@@XZ")));
+        cameraUp = reinterpret_cast<CameraVector>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?ViewGetUpVector@C3D_CAMERA@@QEAA?AVC3DVECTOR3@@XZ")));
+        buildingTypeCount = reinterpret_cast<BuildingTypeCount>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?EditorGetNumTypes@C3D_BUILDING@@QEAAIXZ")));
+        buildingFragmentCount = reinterpret_cast<BuildingFragmentCount>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?GetTypeNumFragments@C3D_BUILDING@@QEAAHH@Z")));
+        buildingType = reinterpret_cast<BuildingType>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?GetType@C3D_BUILDING@@QEAAPEAUTYPE@1@H@Z")));
+        buildingFragment = reinterpret_cast<BuildingFragment>(reinterpret_cast<void*>(GetProcAddress(engine,
+            "?GetFragment@C3D_BUILDING@@QEAAPEAUFRAGMENT@1@HH@Z")));
+    }
     host = api;
     if (api->configString) {
-        api->configString("plugins\\RoundaboutArc.ini", "controls", "activation", activationText,
+        api->configString("plugins\\EasyRoundabouts.ini", "controls", "activation", activationText,
                           sizeof(activationText), "ALT+R");
         if (!parseActivation(activationText, activation)) {
-            api->log("[Roundabout Arc] Invalid activation '%s'; using ALT+R.", activationText);
+            api->log("[Easy Roundabouts] Invalid activation '%s'; using ALT+R.", activationText);
             activation = {};
             std::strcpy(activationText, "ALT+R");
         }
     }
-    info->name = "Roundabout Arc";
-    info->version = "0.3.3-experimental";
+    info->name = "Easy Roundabouts";
+    info->version = "0.5.3-footpaths-prototype";
     return 0;
 }
 
@@ -816,34 +1164,48 @@ extern "C" __declspec(dllexport) int TsmPluginStart() {
     nativeRefreshNode = reinterpret_cast<RefreshNode>(host->exeBase + refreshNodeRva);
     void* original = nullptr;
     if (!host->installInlineHook(host->exeBase + roadToolRva, reinterpret_cast<void*>(&roadTool), &original,
-                                 roadToolBytes, sizeof(roadToolBytes), "RoundaboutArc.RoadTool")) return 1;
+                                 roadToolBytes, sizeof(roadToolBytes), "EasyRoundabouts.RoadTool")) return 1;
     nativeRoadTool = reinterpret_cast<RoadTool>(original);
+    original = nullptr;
+    if (host->installInlineHook(host->exeBase + railToolRva, reinterpret_cast<void*>(&railTool), &original,
+                                railToolBytes, sizeof(railToolBytes), "EasyRoundabouts.RailTool")) {
+        nativeRailTool = reinterpret_cast<RoadTool>(original);
+    } else {
+        // The road hook is already active, so the DLL must remain loaded.
+        host->log("[Easy Roundabouts] Railway hook unavailable; road rings remain enabled.");
+    }
     axisSlot = host->findIatSlot(host->exeModule, "C3DDLL64.dll", "?CommonInterfaceGetAxisValue@C3D_INPUT@@QEAAMPEADPEAHMM@Z");
     if (axisSlot && *axisSlot) {
         nativeInputAxis = reinterpret_cast<InputAxis>(*axisSlot);
         void* refresh = nullptr;
         if (host->patchIat(host->exeModule, "C3DDLL64.dll", "?RefreshData@C3D_INPUT@@QEAAXPEAUHWND__@@PEAVC3D_TIMER@@@Z",
-                           reinterpret_cast<void*>(&refreshInput), &refresh, "RoundaboutArc.InputFrame")) {
+                           reinterpret_cast<void*>(&refreshInput), &refresh, "EasyRoundabouts.InputFrame")) {
             previousRefresh = reinterpret_cast<RefreshInput>(refresh);
         }
     }
+    if (!previousRefresh)
+        host->log("[Easy Roundabouts] Input-frame hook unavailable; pedestrian rings disabled.");
     void* button = nullptr;
     if (host->patchIat(host->exeModule, "C3DDLL64.dll",
             "?CommonInterfaceGetButtonDown@C3D_INPUT@@QEAA_NPEAD@Z",
-            reinterpret_cast<void*>(&filteredButtonDown), &button, "RoundaboutArc.CameraDown"))
+            reinterpret_cast<void*>(&filteredButtonDown), &button, "EasyRoundabouts.CameraDown"))
         nativeButtonDown = reinterpret_cast<InputButton>(button);
     button = nullptr;
     if (host->patchIat(host->exeModule, "C3DDLL64.dll",
             "?CommonInterfaceGetButtonPress@C3D_INPUT@@QEAA_NPEAD@Z",
-            reinterpret_cast<void*>(&filteredButtonPress), &button, "RoundaboutArc.CameraPress"))
+            reinterpret_cast<void*>(&filteredButtonPress), &button, "EasyRoundabouts.CameraPress"))
         nativeButtonPress = reinterpret_cast<InputButton>(button);
     void* endDraw = nullptr;
     if (host->patchIat(host->exeModule, "C3DDLL64.dll", "?EndDraw@C3D_PANEL2D@@QEAAXXZ",
-            reinterpret_cast<void*>(&endPanelDraw), &endDraw, "RoundaboutArc.PreviewRender"))
+            reinterpret_cast<void*>(&endPanelDraw), &endDraw, "EasyRoundabouts.PreviewRender"))
         nativeEndPanelDraw = reinterpret_cast<EndPanelDraw>(endDraw);
-    host->log("[Roundabout Arc] Camera interception %s; render-stage preview %s.",
+    host->log("[Easy Roundabouts] Building footprint guard %s.",
+              buildingTypeCount && buildingFragmentCount && buildingType && buildingFragment ? "enabled" : "unavailable; placement will be rejected");
+    host->log("[Easy Roundabouts] Camera-facing diameter %s.",
+              renderCamera && cameraPosition && cameraLookAt && cameraUp ? "enabled" : "unavailable; using ground-plane fallback");
+    host->log("[Easy Roundabouts] Camera interception %s; render-stage preview %s.",
               nativeButtonDown ? "installed" : "unavailable", nativeEndPanelDraw ? "installed" : "unavailable");
-    host->log("[Roundabout Arc] Ready. Hold %s, wheel sets radius, click LMB places ring at cursor. Wheel %s, outline %s.",
+    host->log("[Easy Roundabouts] Ready. Hold %s, wheel sets radius, click LMB places ring at cursor. Wheel %s, outline %s.",
               activationText, previousRefresh ? "enabled" : "unavailable", nativeDrawLine ? "enabled" : "unavailable");
     return 0;
 }
