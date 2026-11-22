@@ -57,6 +57,16 @@ uintptr_t routeStub(Object p, const Point* point, int kind, int surface, uint8_t
     assert(p == manager.data());
     if (state.network == Network::Footpath) assert(controllerMemory[parallelModeOffset] == 0);
     assert(kind == expectedKind && surface == expectedSurface && list->end == list->capacity && list->end > list->begin);
+    if (read<int>(p, 0x258) == 0) {
+        // Native car routing discards intervals of 3 m or less. Validate the
+        // actual construction input rather than only the visible ring outline.
+        Point previous = read<Point>(read<Object>(p, startNodeOffset), 4);
+        for (auto* sample = list->begin; sample != list->end; ++sample) {
+            assert(std::hypot(sample->position.x - previous.x, sample->position.z - previous.z) > 3.0f);
+            previous = sample->position;
+        }
+        assert(std::hypot(point->x - previous.x, point->z - previous.z) > 3.0f);
+    }
     auto* node = nodeAt(*point);
     p[endAttachedOffset] = node != nullptr;
     // The engine keeps the preview endpoint and its real attachment separately.
@@ -262,6 +272,14 @@ int main() {
             assert(std::abs(std::hypot(p.x - center.x, p.z - center.z) - radius) < 0.002f && p.y == 2);
             assert(extent(p, ring.points[(i + 1) % (ring.spans * 4)], 2.001f));
         }
+    }
+    // Cover every supported road radius tick, including the minimum, with
+    // all four construction arcs. The preview remains at its finer spacing.
+    setup();
+    for (int tick = 10; tick <= 256; ++tick) {
+        assert(makeRing(center, tick * 1.953125f, nullptr, ring));
+        for (size_t arc = 0; arc < 4; ++arc)
+            assert(prepareArc(manager.data(), ring, arc, expectedKind, expectedSurface, nullptr, nullptr));
     }
     state.radius = 35;
     assert(makeRing(center, state.radius, nullptr, ring));

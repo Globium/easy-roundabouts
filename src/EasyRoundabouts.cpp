@@ -655,8 +655,16 @@ bool prepareArc(Object planner, const Ring& ring, size_t arc, int kind, int surf
     const Point direction{};
     nativeStartRoute(planner, &start, 0, 0, -20, startNode, &direction);
     std::array<Sample, maxArcSpans> samples{};
-    for (size_t i = 1; i < ring.spans; ++i) samples[i - 1].position = ring.points[first + i];
-    const SampleList list{samples.data(), samples.data() + ring.spans - 1, samples.data() + ring.spans - 1};
+    // The car trajectory builder (0x683240) skips sample intervals <= 3 m.
+    // Keep the 2 m outline for preview/collision checks, but feed road construction
+    // points about 5 m apart so its driving path retains the curve.
+    const bool road = read<int>(planner, 0x258) == 0;
+    const size_t spans = road
+        ? std::max<size_t>(2, static_cast<size_t>(ring.radius * 1.57079632679f / 5.0f))
+        : ring.spans;
+    for (size_t i = 1; i < spans; ++i)
+        samples[i - 1].position = ring.points[first + i * ring.spans / spans];
+    const SampleList list{samples.data(), samples.data() + spans - 1, samples.data() + spans - 1};
     nativeBuildRoute(planner, &end, kind, surface, 0, 0, 0, &list, 0, 0);
 
     Point actualStart, actualEnd;
@@ -1148,7 +1156,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         }
     }
     info->name = "Easy Roundabouts";
-    info->version = "0.5.3-footpaths-prototype";
+    info->version = "0.5.4";
     return 0;
 }
 
