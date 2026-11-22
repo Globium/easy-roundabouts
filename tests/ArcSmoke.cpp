@@ -1,7 +1,7 @@
 #include <windows.h>
 SHORT testKeyState(int key);
 #define GetAsyncKeyState testKeyState
-#include "../src/RoundaboutArc.cpp"
+#include "../src/EasyRoundabouts.cpp"
 #undef GetAsyncKeyState
 #include <cassert>
 #include <cstdio>
@@ -150,6 +150,17 @@ int fragmentsStub(void*, int type) { return mockFragmentCounts.at(type); }
 Object typeStub(void*, int type) { return mockBuildingTypes.at(type).data(); }
 Object fragmentStub(void*, int, int i) { return mockFragments.at(i).data(); }
 void nativeToolStub(Object, int, int) { ++nativeCalls; }
+size_t deferredHookCalls = 0;
+int deferredHookStub(void* target, void* detour, void** trampoline,
+                     const unsigned char* expected, size_t stolen, const char* label) {
+    assert(target == image.data() + footpathToolRva);
+    assert(detour == reinterpret_cast<void*>(&footpathTool));
+    assert(stolen == 14 && !std::memcmp(target, expected, stolen));
+    assert(std::strcmp(label, "EasyRoundabouts.FootpathTool") == 0);
+    *trampoline = reinterpret_cast<void*>(&nativeToolStub);
+    ++deferredHookCalls;
+    return 1;
+}
 bool buttonStub(void*, char*) { ++buttonCalls; return true; }
 void panelStub(void*) { ++panelCalls; }
 void lineStub(void*, const Point* a, const Point* b, uint32_t color, void*) {
@@ -203,6 +214,7 @@ int main() {
     api.readablePtr = readableStub;
     api.log = logStub;
     host = &api;
+    footpathHookAttempted = 1; // Tool tests set their native handler explicitly.
     terrainHeight = terrainStub;
     terrainSize = sizeStub;
     terrainResolution = resolutionStub;
@@ -529,6 +541,22 @@ int main() {
     entry.fill(0); entry[0] = 0xff; entry[1] = 0x25;
     assert(footpathHookSize(entry.data()) == 0);
 
+    // EasyRoundabouts starts before ParallelFootpaths. Chain the hook present
+    // on the first input frame, and never patch the entry again on later frames.
+    std::memcpy(entry.data() + 6, &destination, sizeof(destination));
+    std::memcpy(image.data() + footpathToolRva, entry.data(), entry.size());
+    api.installInlineHook = deferredHookStub;
+    footpathHookAttempted = 0;
+    nativeFootpathTool = nullptr;
+    previousRefresh = [](void*, HWND, void*) {};
+    state.enabled = false;
+    refreshInput(nullptr, nullptr, nullptr);
+    assert(deferredHookCalls == 1 && nativeFootpathTool == nativeToolStub);
+    refreshInput(nullptr, nullptr, nullptr);
+    assert(deferredHookCalls == 1);
+    api.installInlineHook = nullptr;
+    previousRefresh = nullptr;
+
     // Reject other networks before creating any pedestrian edge, in both directions.
     for (const auto blockedBy : {roadPlannerOffset, railPlannerOffset}) {
         setup(); altHeld = rHeld = true;
@@ -704,5 +732,5 @@ int main() {
     assert(!placeRing(manager.data(), ring, center, 2, 3) && commits == 0);
     buildingFragment = fragmentStub;
 
-    std::puts("Cross-network collision rejection, pedestrian surfaces, F4 restoration, chained footpath hook, building footprint rejection before placement, physical-camera orientation, grid fifths, whole-grid endpoints, diameter line glyphs, rail hook, independent radii, extended geometry, ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
+    std::puts("Deferred footpath chaining after plugin startup, cross-network collision rejection, pedestrian surfaces, F4 restoration, chained footpath hook, building footprint rejection before placement, physical-camera orientation, grid fifths, whole-grid endpoints, diameter line glyphs, rail hook, independent radii, extended geometry, ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
 }

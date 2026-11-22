@@ -1,6 +1,6 @@
 # Easy Roundabouts
 
-Roundabout Arc 0.5.2-footpaths-prototype — ветка railway-rings
+Easy Roundabouts 0.5.3-footpaths-prototype — ветка railway-rings
 
 Workers & Resources: Soviet Republic 1.1.1.13, Steam build 24922914, Windows x64. TesmioLoader API 4.
 
@@ -42,7 +42,7 @@ G определяется по размеру рельефа и разреше�
 
 ## Настройка клавиш
 
-Файл RoundaboutArc.ini находится рядом с RoundaboutArc.dll, в папке tesmioloader/build/plugins.
+Файл EasyRoundabouts.ini находится рядом с EasyRoundabouts.dll, в папке tesmioloader/build/plugins.
 
     [controls]
     activation = ALT+R
@@ -57,12 +57,16 @@ G определяется по размеру рельефа и разреше�
 
 В журнале tesmioloader.log видны активное сочетание, версия плагина и результат Closed ring placed или Rollback.
 
+## Переименование в 0.5.3
+
+DLL, INI и отображаемое имя переименованы в EasyRoundabouts / Easy Roundabouts. При обновлении закройте игру, замените старую RoundaboutArc.dll на EasyRoundabouts.dll и переименуйте свой RoundaboutArc.ini в EasyRoundabouts.ini, сохранив настройки. Не оставляйте обе DLL включёнными: это две копии одного плагина. Перехват пешеходного инструмента устанавливается на первом кадре ввода, после запуска всех плагинов; это сохраняет цепочку с Parallel Footpaths независимо от алфавитного порядка DLL.
+
 ## Установка
 
-Скопируйте plugins/RoundaboutArc.dll и plugins/RoundaboutArc.ini в папку plugins вашей установленной TesmioLoader. При обновлении сохраните свой INI. Запускайте игру через tesmiolauncher.exe.
+Скопируйте plugins/EasyRoundabouts.dll и plugins/EasyRoundabouts.ini в папку plugins вашей установленной TesmioLoader. При обновлении сохраните свой INI. Запускайте игру через tesmiolauncher.exe.
 
 ## Сборка и тесты
 
-Нужен Zig 0.15.2 для Windows x64. Запустите `build.cmd` при доступном zig.exe в PATH или передайте путь: `build.cmd "C:\tools\zig\zig.exe"`. Скрипт собирает DLL в build/RoundaboutArc.dll и запускает тест с подставным планировщиком. Исходники находятся в src, тесты в tests. Собранная версия для установки лежит в plugins.
+Нужен Zig 0.15.2 для Windows x64. Запустите `build.cmd` при доступном zig.exe в PATH или передайте путь: `build.cmd "C:\tools\zig\zig.exe"`. Скрипт собирает DLL в build/EasyRoundabouts.dll и запускает тест с подставным планировщиком. Исходники находятся в src, тесты в tests. Собранная версия для установки лежит в plugins.
 
 Плагин экспериментальный и привязан к указанной сборке игры; при несовпадении исполняемого файла загрузка отклоняется. Рекомендуется проверять на отдельном сохранении.

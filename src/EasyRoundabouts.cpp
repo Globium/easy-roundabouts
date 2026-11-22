@@ -279,7 +279,13 @@ bool swapAxis(InputAxis expected, InputAxis replacement) {
     return result == expectedPtr;
 }
 
+volatile LONG footpathHookAttempted = 0;
+void installFootpathHookOnce();
+
 void refreshInput(void* input, HWND window, void* timer) {
+    // All plugin Start callbacks have finished before the first input frame.
+    // This keeps chaining safe even when EasyRoundabouts sorts before ParallelFootpaths.
+    installFootpathHookOnce();
     // Release our slot before the other input hooks choose who owns this frame.
     swapAxis(filteredAxis, nativeInputAxis);
     {
@@ -446,7 +452,7 @@ bool boxCrossesRing(const Point& low, const Point& high, const Ring& ring) {
 
 bool clearOfBuildings(const Ring& ring) {
     if (!buildingTypeCount || !buildingFragmentCount || !buildingType || !buildingFragment) {
-        host->log("[Roundabout Arc] Ring rejected: building collision API unavailable.");
+        host->log("[Easy Roundabouts] Ring rejected: building collision API unavailable.");
         return false;
     }
     const auto* world = read<const unsigned char*>(host->exeBase, worldPointerRva);
@@ -473,7 +479,7 @@ bool clearOfBuildings(const Ring& ring) {
             if (!std::isfinite(low.x) || !std::isfinite(low.z) || !std::isfinite(high.x) ||
                 !std::isfinite(high.z) || low.x > high.x || low.z > high.z) return false;
             if (boxCrossesRing(low, high, ring)) {
-                host->log("[Roundabout Arc] Ring rejected: building footprint intersects circumference (type %u, instance %d).", type, i);
+                host->log("[Easy Roundabouts] Ring rejected: building footprint intersects circumference (type %u, instance %d).", type, i);
                 return false;
             }
         }
@@ -747,7 +753,7 @@ bool ringTopology(const std::vector<Object>& edges, const Point& start, const Po
 bool rollback(Object planner, const Baseline& baseline) {
     std::vector<Object> live;
     if (!collectNewEdges(planner, baseline, live)) {
-        host->log("[Roundabout Arc] Road list changed unexpectedly; automatic rollback stopped.");
+        host->log("[Easy Roundabouts] Road list changed unexpectedly; automatic rollback stopped.");
         return false;
     }
     size_t count = 0;
@@ -758,7 +764,7 @@ bool rollback(Object planner, const Baseline& baseline) {
         nativeRemoveEdge(planner, edge, 1, -1, 1);
         if (!collectNewEdges(planner, baseline, live) || live.size() >= before) break;
     }
-    host->log("[Roundabout Arc] Rollback: %zu new edges remain.", live.size());
+    host->log("[Easy Roundabouts] Rollback: %zu new edges remain.", live.size());
     return live.empty();
 }
 
@@ -780,7 +786,7 @@ bool splitOpenRing(Object planner, const Baseline& baseline, std::vector<Object>
     nativeResetPreview(planner, planner + 0x408);
     nativeSplitEdge(planner, edgeIndex, sampleIndex, nullptr);
     if (!collectNewEdges(planner, baseline, added) || added.size() < 2) return false;
-    host->log("[Roundabout Arc] Preserved an intermediate node before closing (%zu edges).", added.size());
+    host->log("[Easy Roundabouts] Preserved an intermediate node before closing (%zu edges).", added.size());
     return true;
 }
 
@@ -857,7 +863,7 @@ bool smoothRing(Object planner, const std::vector<Object>& edges, const Ring& ri
     }
     for (auto* node : nodes) nativeRefreshNode(planner, node);
     for (auto& repair : repairs) nativeRebuildEdge(planner, repair.edge, 0, 1, nullptr);
-    host->log("[Roundabout Arc] Resampled %zu edges on the circle and rebuilt road geometry.", repairs.size());
+    host->log("[Easy Roundabouts] Resampled %zu edges on the circle and rebuilt road geometry.", repairs.size());
     return true;
 }
 
@@ -870,7 +876,7 @@ bool clearOfOtherNetworks(Object controller, Object selectedPlanner, const Ring&
         EdgeList edges;
         if (!getEdges(other, edges) || !clearOfExistingRoads(edges, ring.center, ring.radius)) {
             const char* network = offset == roadPlannerOffset ? "road" : offset == railPlannerOffset ? "railway" : "footpath";
-            host->log("[Roundabout Arc] Ring rejected: existing %s near circumference.", network);
+            host->log("[Easy Roundabouts] Ring rejected: existing %s near circumference.", network);
             return false;
         }
     }
@@ -882,7 +888,7 @@ bool placeRing(Object planner, const Ring& ring, const Point& center, int kind, 
     if (!clearOfOtherNetworks(controller, planner, ring)) return false;
     EdgeList initial;
     if (!getEdges(planner, initial) || !clearOfExistingRoads(initial, center, state.radius)) {
-        host->log("[Roundabout Arc] Ring rejected: existing road near circumference.");
+        host->log("[Easy Roundabouts] Ring rejected: existing road near circumference.");
         return false;
     }
     if (!clearOfBuildings(ring)) return false;
@@ -891,7 +897,7 @@ bool placeRing(Object planner, const Ring& ring, const Point& center, int kind, 
     clearHover();
     for (size_t arc = 0; arc < 4; ++arc) {
         if (!prepareArc(planner, ring, arc, kind, surface, nullptr, nullptr)) {
-            host->log("[Roundabout Arc] Ring rejected during preflight at arc %zu/4 (%d/%d).",
+            host->log("[Easy Roundabouts] Ring rejected during preflight at arc %zu/4 (%d/%d).",
                       arc + 1, read<int>(planner, 0x318), read<int>(planner, 0x31c));
             nativeResetPreview(planner, planner + 0x408);
             return false;
@@ -906,11 +912,11 @@ bool placeRing(Object planner, const Ring& ring, const Point& center, int kind, 
         const bool closes = committed == 3;
         if (closes && (!splitOpenRing(planner, baseline, added) ||
             !ringTopology(added, ring.points[0], ring.points[3 * ring.spans], false, firstNode, previousNode))) {
-            host->log("[Roundabout Arc] Could not preserve an intermediate node before closure.");
+            host->log("[Easy Roundabouts] Could not preserve an intermediate node before closure.");
             break;
         }
         if (!prepareArc(planner, ring, committed, kind, surface, previousNode, closes ? firstNode : nullptr)) {
-            host->log("[Roundabout Arc] Arc %zu/4 rejected before commit (%d/%d, attached %u/%u).",
+            host->log("[Easy Roundabouts] Arc %zu/4 rejected before commit (%d/%d, attached %u/%u).",
                       committed + 1, read<int>(planner, 0x318), read<int>(planner, 0x31c),
                       unsigned(planner[startAttachedOffset]), unsigned(planner[endAttachedOffset]));
             break;
@@ -919,28 +925,28 @@ bool placeRing(Object planner, const Ring& ring, const Point& center, int kind, 
         const auto& to = ring.points[((committed + 1) % 4) * ring.spans];
         if (!collectNewEdges(planner, baseline, added) ||
             !ringTopology(added, ring.points[0], to, closes, firstNode, previousNode)) {
-            host->log("[Roundabout Arc] Arc %zu/4 did not yield the expected road graph (%zu active edges).",
+            host->log("[Easy Roundabouts] Arc %zu/4 did not yield the expected road graph (%zu active edges).",
                       committed + 1, added.size());
             for (auto* edge : added) {
                 Point a, b;
                 if (!pointOf(read<Object>(edge, edgeStartOffset), a) ||
                     !pointOf(read<Object>(edge, edgeEndOffset), b)) continue;
-                host->log("[Roundabout Arc]   edge (%.2f, %.2f, %.2f) -> (%.2f, %.2f, %.2f)",
+                host->log("[Easy Roundabouts]   edge (%.2f, %.2f, %.2f) -> (%.2f, %.2f, %.2f)",
                           a.x, a.y, a.z, b.x, b.y, b.z);
             }
             break;
         }
-        host->log("[Roundabout Arc] Arc %zu/4 connected (%zu active edges).", committed + 1, added.size());
+        host->log("[Easy Roundabouts] Arc %zu/4 connected (%zu active edges).", committed + 1, added.size());
     }
     nativeResetPreview(planner, planner + 0x408);
     if (committed == 4 && !smoothRing(planner, added, ring)) {
-        host->log("[Roundabout Arc] Could not normalize final road geometry; reverting placement.");
+        host->log("[Easy Roundabouts] Could not normalize final road geometry; reverting placement.");
         rollback(planner, baseline);
         clearHover();
         return false;
     }
     if (committed == 4) {
-        host->log("[Roundabout Arc] Closed ring placed at (%.1f, %.1f), radius %.0f m.",
+        host->log("[Easy Roundabouts] Closed ring placed at (%.1f, %.1f), radius %.0f m.",
                   center.x, center.z, state.radius);
     } else {
         rollback(planner, baseline);
@@ -1034,7 +1040,7 @@ void networkTool(Object controller, int kind, int surface, Network network) {
     ring.gridCell = state.gridCell;
     publishPreview(ring, center);
     if (place) {
-        host->log("[Roundabout Arc] Requested %s ring: kind %d, surface %d, radius %.0f m.",
+        host->log("[Easy Roundabouts] Requested %s ring: kind %d, surface %d, radius %.0f m.",
                   footpath ? "footpath" : railway ? "railway" : "road", kind, surface, state.radius);
         ScopedParallelPause pause(footpath ? controller : nullptr);
         placeRing(planner, ring, center, kind, surface, controller);
@@ -1053,6 +1059,21 @@ size_t footpathHookSize(const unsigned char* target) {
     uintptr_t destination = 0;
     std::memcpy(&destination, target + sizeof(jump), sizeof(destination));
     return destination && host->readablePtr(reinterpret_cast<void*>(destination), 1) ? 14 : 0;
+}
+void installFootpathHookOnce() {
+    if (InterlockedCompareExchange(&footpathHookAttempted, 1, 0) != 0) return;
+    void* original = nullptr;
+    auto* footpathEntry = host->exeBase + footpathToolRva;
+    const auto footpathBytes = footpathHookSize(footpathEntry);
+    std::array<unsigned char, sizeof(railToolBytes)> expectedFootpath{};
+    if (footpathBytes) std::memcpy(expectedFootpath.data(), footpathEntry, footpathBytes);
+    if (footpathBytes && host->installInlineHook(footpathEntry, reinterpret_cast<void*>(&footpathTool), &original,
+            expectedFootpath.data(), footpathBytes, "EasyRoundabouts.FootpathTool")) {
+        nativeFootpathTool = reinterpret_cast<RoadTool>(original);
+        host->log("[Easy Roundabouts] Footpath hook installed%s.", footpathBytes == 14 ? " (chained)" : "");
+    } else {
+        host->log("[Easy Roundabouts] Footpath hook unavailable; road and rail rings remain enabled.");
+    }
 }
 } // namespace
 
@@ -1080,7 +1101,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         std::memcmp(api->exeBase + splitEdgeRva, splitEdgeBytes, sizeof(splitEdgeBytes)) ||
         std::memcmp(api->exeBase + rebuildEdgeRva, rebuildEdgeBytes, sizeof(rebuildEdgeBytes)) ||
         std::memcmp(api->exeBase + refreshNodeRva, refreshNodeBytes, sizeof(refreshNodeBytes))) {
-        api->log("[Roundabout Arc] Unsupported executable. Expected Steam build 24922914.");
+        api->log("[Easy Roundabouts] Unsupported executable. Expected Steam build 24922914.");
         return 1;
     }
     auto** height = api->findIatSlot(api->exeModule, "C3DDLL64.dll",
@@ -1118,16 +1139,16 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
     }
     host = api;
     if (api->configString) {
-        api->configString("plugins\\RoundaboutArc.ini", "controls", "activation", activationText,
+        api->configString("plugins\\EasyRoundabouts.ini", "controls", "activation", activationText,
                           sizeof(activationText), "ALT+R");
         if (!parseActivation(activationText, activation)) {
-            api->log("[Roundabout Arc] Invalid activation '%s'; using ALT+R.", activationText);
+            api->log("[Easy Roundabouts] Invalid activation '%s'; using ALT+R.", activationText);
             activation = {};
             std::strcpy(activationText, "ALT+R");
         }
     }
-    info->name = "Roundabout Arc";
-    info->version = "0.5.2-footpaths-prototype";
+    info->name = "Easy Roundabouts";
+    info->version = "0.5.3-footpaths-prototype";
     return 0;
 }
 
@@ -1143,58 +1164,48 @@ extern "C" __declspec(dllexport) int TsmPluginStart() {
     nativeRefreshNode = reinterpret_cast<RefreshNode>(host->exeBase + refreshNodeRva);
     void* original = nullptr;
     if (!host->installInlineHook(host->exeBase + roadToolRva, reinterpret_cast<void*>(&roadTool), &original,
-                                 roadToolBytes, sizeof(roadToolBytes), "RoundaboutArc.RoadTool")) return 1;
+                                 roadToolBytes, sizeof(roadToolBytes), "EasyRoundabouts.RoadTool")) return 1;
     nativeRoadTool = reinterpret_cast<RoadTool>(original);
     original = nullptr;
     if (host->installInlineHook(host->exeBase + railToolRva, reinterpret_cast<void*>(&railTool), &original,
-                                railToolBytes, sizeof(railToolBytes), "RoundaboutArc.RailTool")) {
+                                railToolBytes, sizeof(railToolBytes), "EasyRoundabouts.RailTool")) {
         nativeRailTool = reinterpret_cast<RoadTool>(original);
     } else {
         // The road hook is already active, so the DLL must remain loaded.
-        host->log("[Roundabout Arc] Railway hook unavailable; road rings remain enabled.");
-    }
-    original = nullptr;
-    auto* footpathEntry = host->exeBase + footpathToolRva;
-    const auto footpathBytes = footpathHookSize(footpathEntry);
-    std::array<unsigned char, sizeof(railToolBytes)> expectedFootpath{};
-    if (footpathBytes) std::memcpy(expectedFootpath.data(), footpathEntry, footpathBytes);
-    if (footpathBytes && host->installInlineHook(footpathEntry, reinterpret_cast<void*>(&footpathTool), &original,
-            expectedFootpath.data(), footpathBytes, "RoundaboutArc.FootpathTool")) {
-        nativeFootpathTool = reinterpret_cast<RoadTool>(original);
-        host->log("[Roundabout Arc] Footpath hook installed%s.", footpathBytes == 14 ? " (chained)" : "");
-    } else {
-        host->log("[Roundabout Arc] Footpath hook unavailable; road and rail rings remain enabled.");
+        host->log("[Easy Roundabouts] Railway hook unavailable; road rings remain enabled.");
     }
     axisSlot = host->findIatSlot(host->exeModule, "C3DDLL64.dll", "?CommonInterfaceGetAxisValue@C3D_INPUT@@QEAAMPEADPEAHMM@Z");
     if (axisSlot && *axisSlot) {
         nativeInputAxis = reinterpret_cast<InputAxis>(*axisSlot);
         void* refresh = nullptr;
         if (host->patchIat(host->exeModule, "C3DDLL64.dll", "?RefreshData@C3D_INPUT@@QEAAXPEAUHWND__@@PEAVC3D_TIMER@@@Z",
-                           reinterpret_cast<void*>(&refreshInput), &refresh, "RoundaboutArc.InputFrame")) {
+                           reinterpret_cast<void*>(&refreshInput), &refresh, "EasyRoundabouts.InputFrame")) {
             previousRefresh = reinterpret_cast<RefreshInput>(refresh);
         }
     }
+    if (!previousRefresh)
+        host->log("[Easy Roundabouts] Input-frame hook unavailable; pedestrian rings disabled.");
     void* button = nullptr;
     if (host->patchIat(host->exeModule, "C3DDLL64.dll",
             "?CommonInterfaceGetButtonDown@C3D_INPUT@@QEAA_NPEAD@Z",
-            reinterpret_cast<void*>(&filteredButtonDown), &button, "RoundaboutArc.CameraDown"))
+            reinterpret_cast<void*>(&filteredButtonDown), &button, "EasyRoundabouts.CameraDown"))
         nativeButtonDown = reinterpret_cast<InputButton>(button);
     button = nullptr;
     if (host->patchIat(host->exeModule, "C3DDLL64.dll",
             "?CommonInterfaceGetButtonPress@C3D_INPUT@@QEAA_NPEAD@Z",
-            reinterpret_cast<void*>(&filteredButtonPress), &button, "RoundaboutArc.CameraPress"))
+            reinterpret_cast<void*>(&filteredButtonPress), &button, "EasyRoundabouts.CameraPress"))
         nativeButtonPress = reinterpret_cast<InputButton>(button);
     void* endDraw = nullptr;
     if (host->patchIat(host->exeModule, "C3DDLL64.dll", "?EndDraw@C3D_PANEL2D@@QEAAXXZ",
-            reinterpret_cast<void*>(&endPanelDraw), &endDraw, "RoundaboutArc.PreviewRender"))
+            reinterpret_cast<void*>(&endPanelDraw), &endDraw, "EasyRoundabouts.PreviewRender"))
         nativeEndPanelDraw = reinterpret_cast<EndPanelDraw>(endDraw);
-    host->log("[Roundabout Arc] Building footprint guard %s.",
+    host->log("[Easy Roundabouts] Building footprint guard %s.",
               buildingTypeCount && buildingFragmentCount && buildingType && buildingFragment ? "enabled" : "unavailable; placement will be rejected");
-    host->log("[Roundabout Arc] Camera-facing diameter %s.",
+    host->log("[Easy Roundabouts] Camera-facing diameter %s.",
               renderCamera && cameraPosition && cameraLookAt && cameraUp ? "enabled" : "unavailable; using ground-plane fallback");
-    host->log("[Roundabout Arc] Camera interception %s; render-stage preview %s.",
+    host->log("[Easy Roundabouts] Camera interception %s; render-stage preview %s.",
               nativeButtonDown ? "installed" : "unavailable", nativeEndPanelDraw ? "installed" : "unavailable");
-    host->log("[Roundabout Arc] Ready. Hold %s, wheel sets radius, click LMB places ring at cursor. Wheel %s, outline %s.",
+    host->log("[Easy Roundabouts] Ready. Hold %s, wheel sets radius, click LMB places ring at cursor. Wheel %s, outline %s.",
               activationText, previousRefresh ? "enabled" : "unavailable", nativeDrawLine ? "enabled" : "unavailable");
     return 0;
 }
