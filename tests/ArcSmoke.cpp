@@ -7,7 +7,7 @@ SHORT testKeyState(int key);
 #include <cstdio>
 
 namespace {
-std::array<unsigned char, 0xa9d000> image;
+std::array<unsigned char, 0xae9000> image;
 std::array<unsigned char, 0x800> manager;
 std::array<unsigned char, 20> previewStart, previewEnd;
 std::array<std::array<unsigned char, 512>, 8> nodes, pieces;
@@ -19,8 +19,8 @@ bool mergeSecond;
 bool mergeAll;
 size_t splits;
 std::array<std::array<Sample, 10>, 8> edgeSamples;
-std::array<unsigned char, 0x1000> worldMemory;
-std::array<unsigned char, 0xfa00> controllerMemory;
+std::array<unsigned char, 0x1200> worldMemory;
+std::array<unsigned char, 0xfb00> controllerMemory;
 size_t rebuilds, nativeCalls;
 int expectedKind = 2, expectedSurface = 3;
 bool altHeld, rHeld, ctrlHeld, shiftHeld, f6Held;
@@ -30,6 +30,26 @@ size_t panelsAtLabel;
 std::vector<Point> glyphPoints;
 Point viewPosition{}, viewLookAt{}, viewUpHint{};
 size_t cameraReads, vectorReads;
+struct VisualPiece {CurvePoint from,to,center;bool arc,positive;};
+std::vector<VisualPiece> visualPieces;
+size_t centerFallbacks=0;
+Object visualCurveStart(Object curve,const CurvePoint* start) {
+    std::memset(curve,0,0x40);
+    std::memcpy(curve,start,sizeof(*start));
+    std::memcpy(curve+0x10,start,sizeof(*start));
+    visualPieces.clear();return curve;
+}
+bool visualCurveLine(Object curve,const CurvePoint* to,double) {
+    const auto from=read<CurvePoint>(curve,0x10);
+    visualPieces.push_back({from,*to,{},false,false});
+    std::memcpy(curve+0x10,to,sizeof(*to));return true;
+}
+bool visualCurveArc(Object curve,const CurvePoint* center,const CurvePoint* to,bool positive,double) {
+    const auto from=read<CurvePoint>(curve,0x10);
+    visualPieces.push_back({from,*to,*center,true,positive});
+    std::memcpy(curve+0x10,to,sizeof(*to));return true;
+}
+bool visualCenterFallback(Object,Object,const double*,const double*,int) {++centerFallbacks;return false;}
 std::array<std::array<unsigned char,0x2330>,2> mockBuildingTypes;
 std::array<std::array<unsigned char,0x118>,4> mockFragments;
 std::array<std::array<unsigned char,0x90>,2> mockBuildingModels;
@@ -207,7 +227,7 @@ void setup() {
     roadRadiusTicks = 20; railRadiusTicks = 75; footpathRadiusTicks = 10;
     put(image.data(), worldPointerRva, worldMemory.data());
     put(worldMemory.data(), terrainOffset, worldMemory.data());
-    put(worldMemory.data(), 0xff8, worldMemory.data());
+    put(worldMemory.data(), buildingsOffset, worldMemory.data());
     put(nodes[0].data(), 4, Point{-800, 2, -800});
     put(nodes[1].data(), 4, Point{-700, 2, -800});
     put(pieces[0].data(), edgeStartOffset, nodes[0].data());
@@ -822,5 +842,118 @@ int main() {
     assert(!placeRing(manager.data(), ring, center, 2, 3) && commits == 0);
     buildingFragment = fragmentStub;
 
-    std::puts("Deferred footpath chaining after plugin startup, cross-network collision rejection, pedestrian surfaces, F4 restoration, chained footpath hook, building footprint rejection before placement, physical-camera orientation, grid fifths, whole-grid endpoints, diameter line glyphs, rail hook, independent radii, extended geometry, ground-road variants (trolleybus, tram, narrow one-way), configurable key binding, camera suppression, render-stage preview, wheel radius, single-click placement, seam resampling, closure, and rollback passed.");
+    // Fit only circular geometry; keep all live trajectory bytes unchanged.
+    setup();
+    std::array<unsigned char,512> visualEdge{};
+    std::array<unsigned char,64> visualStart{},visualEnd{};
+    std::array<Sample,8> visualSamples{};
+    const auto circlePoint=[](double angle) {
+        return Point{float(-4450+19.53125*std::cos(angle)),11.6f,float(3370+19.53125*std::sin(angle))};
+    };
+    put(visualStart.data(),4,circlePoint(0));
+    put(visualEnd.data(),4,circlePoint(1.35));
+    put(visualEdge.data(),edgeStartOffset,visualStart.data());
+    put(visualEdge.data(),edgeEndOffset,visualEnd.data());
+    put(visualEdge.data(),8,visualSamples.data());
+    put(visualEdge.data(),0x10,visualSamples.data()+visualSamples.size());
+    for(size_t i=0;i<visualSamples.size();++i)visualSamples[i].position=circlePoint(.15*(i+1));
+    const auto trajectoryBefore=visualSamples;
+    CircularSupport circle;
+    assert(circularSupport(visualEdge.data(),visualSamples[2].position,circle));
+    assert(std::hypot(circle.x+4450,circle.z-3370)<.01);
+    assert(std::abs(circle.radius-19.53125)<.01);
+    assert(std::memcmp(visualSamples.data(),trajectoryBefore.data(),sizeof(visualSamples))==0);
+    visualSamples[4].position.x+=.2f;
+    assert(!circularSupport(visualEdge.data(),visualSamples[2].position,circle));
+    for(size_t i=0;i<visualSamples.size();++i)visualSamples[i].position={float(i+1),2,0};
+    put(visualStart.data(),4,Point{0,2,0});put(visualEnd.data(),4,Point{9,2,0});
+    assert(!circularSupport(visualEdge.data(),visualSamples[2].position,circle));
+
+    // Reproduce the logged short departure: preserve the actual ring arc to
+    // its node and then the 5.2 m straight arm, rather than fitting a shortcut.
+    for(size_t i=0;i<visualSamples.size();++i)visualSamples[i].position=circlePoint(.15*(i+1));
+    put(visualStart.data(),4,circlePoint(0));put(visualEnd.data(),4,circlePoint(1.35));
+    std::array<unsigned char,512> shortExit{};
+    std::array<unsigned char,64> exitEnd{};
+    std::array<Sample,2> shortSamples{};
+    const Point junction=circlePoint(1.35);
+    const Point endpoint{float(junction.x+5.2*std::cos(1.35)),junction.y,float(junction.z+5.2*std::sin(1.35))};
+    const Point midpoint{(junction.x+endpoint.x)*.5f,junction.y,(junction.z+endpoint.z)*.5f};
+    put(exitEnd.data(),4,endpoint);
+    put(shortExit.data(),edgeStartOffset,visualEnd.data());put(shortExit.data(),edgeEndOffset,exitEnd.data());
+    for(size_t i=0;i<2;++i)shortSamples[i].position={junction.x+(endpoint.x-junction.x)*float(i+1)/3,
+        junction.y,junction.z+(endpoint.z-junction.z)*float(i+1)/3};
+    put(shortExit.data(),8,shortSamples.data());put(shortExit.data(),0x10,shortSamples.data()+2);
+    std::array<unsigned char,512> returnEdge{};
+    std::array<Sample,35> returnSamples{};
+    std::array<Object,3> visualNeighbors{visualEdge.data(),shortExit.data(),returnEdge.data()};
+    put(visualEnd.data(),0x28,visualNeighbors.data());put(visualEnd.data(),0x30,visualNeighbors.data()+2);
+    JunctionPath path;
+    // A circular open arc is not a ring and must pass through unchanged.
+    assert(!junctionPath(visualEdge.data(),visualSamples[5].position,visualSamples[4].position,midpoint,endpoint,path));
+    static std::array<const Point*,4> expectedSupports;
+    expectedSupports={&visualSamples[5].position,&visualSamples[4].position,&midpoint,&endpoint};
+    nativeCenterCurve=visualCenterFallback;
+    nativeJunctionPolygon=[](Object,Object,const Point* a,const Point* aNext,uintptr_t unusedA,
+                            const Point* b,const Point* bNext,uintptr_t unusedB,float width) {
+        assert(a==expectedSupports[0] && aNext==expectedSupports[1]);
+        assert(b==expectedSupports[2] && bNext==expectedSupports[3]);
+        assert(unusedA==11 && unusedB==22 && width==-4.6f && !activeJunctionPath);
+    };
+    junctionPolygon(nullptr,visualEdge.data(),expectedSupports[0],expectedSupports[1],11,
+                    expectedSupports[2],expectedSupports[3],22,-4.6f);
+    // Close the road with a real circular return edge, through actual nodes.
+    put(returnEdge.data(),edgeStartOffset,visualEnd.data());put(returnEdge.data(),edgeEndOffset,visualStart.data());
+    for(size_t i=0;i<returnSamples.size();++i)
+        returnSamples[i].position=circlePoint(1.35+(6.283185307179586-1.35)*double(i+1)/(returnSamples.size()+1));
+    put(returnEdge.data(),8,returnSamples.data());put(returnEdge.data(),0x10,returnSamples.data()+returnSamples.size());
+    std::array<Object,2> startNeighbors{visualEdge.data(),returnEdge.data()};
+    put(visualStart.data(),0x28,startNeighbors.data());put(visualStart.data(),0x30,startNeighbors.data()+2);
+    put(visualEnd.data(),0x30,visualNeighbors.data()+3);
+    assert(junctionPath(visualEdge.data(),visualSamples[5].position,visualSamples[4].position,midpoint,endpoint,path));
+    assert(path.a.curved && !path.b.curved && path.a.node==visualEnd.data());
+    assert(path.a.node==path.b.node);
+    put(returnEdge.data(),0x120,101); // Bridge/elevated network is excluded.
+    assert(!closedCircularRoad(path.a));
+    put(returnEdge.data(),0x120,0);
+    assert(closedCircularRoad(path.a));
+    returnSamples[15].position.x+=1;
+    assert(!closedCircularRoad(path.a));
+    returnSamples[15].position=circlePoint(1.35+(6.283185307179586-1.35)*16/(returnSamples.size()+1));
+    assert(closedCircularRoad(path.a));
+    const auto beforeRing=visualSamples;
+    const auto beforeExit=shortSamples;
+    std::array<unsigned char,0x40> curveMemory{};
+    nativeCurveStart=visualCurveStart;nativeCurveLine=visualCurveLine;nativeCurveArc=visualCurveArc;
+    nativeCenterCurve=visualCenterFallback;
+    activeJunctionPath=&path;
+    assert(centerCurve(nullptr,curveMemory.data(),nullptr,nullptr,1));
+    activeJunctionPath=nullptr;
+    assert(visualPieces.size()==2 && visualPieces[0].arc && !visualPieces[1].arc);
+    assert(!visualPieces[0].positive && centerFallbacks==0);
+    const auto& arc=visualPieces[0];
+    assert(std::hypot(arc.to.x-junction.x,arc.to.z-junction.z)<.001);
+    const double startAngle=std::atan2(arc.from.z-arc.center.z,arc.from.x-arc.center.x);
+    const double endAngle=std::atan2(arc.to.z-arc.center.z,arc.to.x-arc.center.x);
+    const double r=std::hypot(arc.from.x-arc.center.x,arc.from.z-arc.center.z);
+    for(int i=0;i<=20;++i) {
+        const double t=startAngle+(endAngle-startAngle)*i/20;
+        const double x=arc.center.x+r*std::cos(t),z=arc.center.z+r*std::sin(t);
+        assert(std::abs(std::hypot(x+4450,z-3370)-19.53125)<.01);
+    }
+    assert(std::hypot(visualPieces[1].to.x-midpoint.x,visualPieces[1].to.z-midpoint.z)<.001);
+    assert(std::memcmp(visualSamples.data(),beforeRing.data(),sizeof(visualSamples))==0);
+    assert(std::memcmp(shortSamples.data(),beforeExit.data(),sizeof(shortSamples))==0);
+    assert(!centerCurve(nullptr,curveMemory.data(),nullptr,nullptr,1) && centerFallbacks==1);
+    // Empty but reserved native storage must not be overwritten by a constructor.
+    path.consumed=false;activeJunctionPath=&path;
+    put(curveMemory.data(),0x20,uintptr_t(16));put(curveMemory.data(),0x28,uintptr_t(16));
+    put(curveMemory.data(),0x30,uintptr_t(32));
+    assert(!centerCurve(nullptr,curveMemory.data(),nullptr,nullptr,1) && centerFallbacks==2);
+    assert(!path.consumed && read<uintptr_t>(curveMemory.data(),0x20)==16);
+    activeJunctionPath=nullptr;
+    // Wrong support orientation must not attach an unrelated arm to the node.
+    assert(!junctionPath(visualEdge.data(),visualSamples[5].position,visualSamples[4].position,midpoint,junction,path));
+
+    std::puts("Closed-ring visual geometry, open-arc passthrough, topology changes, reserved-storage protection and existing roundabout smoke checks passed.");
 }
