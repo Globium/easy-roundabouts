@@ -13,29 +13,29 @@
 #include "tesmio_api.h"
 
 namespace {
-constexpr size_t roadToolRva = 0x3d0030;
-constexpr size_t railToolRva = 0x3d4670;
-constexpr size_t footpathToolRva = 0x3d67f0;
+constexpr size_t roadToolRva = 0x3ef150;
+constexpr size_t railToolRva = 0x3f3790;
+constexpr size_t footpathToolRva = 0x3f5910;
 constexpr size_t maxArcSpans = 400;
-constexpr size_t buildRouteRva = 0x4fca80;
-constexpr size_t validateRouteRva = 0x51d0f0;
-constexpr size_t startRouteRva = 0x4fbfd0;
-constexpr size_t commitRouteRva = 0x518a10;
-constexpr size_t resetPreviewRva = 0x5429c0;
-constexpr size_t removeEdgeRva = 0x543450;
-constexpr size_t splitEdgeRva = 0x544660;
-constexpr size_t rebuildEdgeRva = 0x552020;
-constexpr size_t refreshNodeRva = 0x541b80;
-constexpr size_t mouseHeldRva = 0xa54e90;
-constexpr size_t mousePressedRva = 0xa54e91;
-constexpr size_t worldPointerRva = 0x9941f0;
-constexpr size_t debugDrawContextRva = 0x9eacd0;
-constexpr size_t roadPlannerOffset = 0xf7a0;
-constexpr size_t railPlannerOffset = 0xf908;
-constexpr size_t footpathPlannerOffset = 0xf968;
-constexpr size_t parallelModeOffset = 0xf600;
-constexpr size_t dragOffset = 0xd2ac;
-constexpr size_t cursorOffset = 0xf6c;
+constexpr size_t buildRouteRva = 0x5230e0;
+constexpr size_t validateRouteRva = 0x543770;
+constexpr size_t startRouteRva = 0x522630;
+constexpr size_t commitRouteRva = 0x53f070;
+constexpr size_t resetPreviewRva = 0x568ef0;
+constexpr size_t removeEdgeRva = 0x569980;
+constexpr size_t splitEdgeRva = 0x56abb0;
+constexpr size_t rebuildEdgeRva = 0x578570;
+constexpr size_t refreshNodeRva = 0x5680b0;
+constexpr size_t mouseHeldRva = 0xa9ef50;
+constexpr size_t mousePressedRva = 0xa9ef51;
+constexpr size_t worldPointerRva = 0x9ddc88;
+constexpr size_t debugDrawContextRva = 0xa34d90;
+constexpr size_t roadPlannerOffset = 0xf840;
+constexpr size_t railPlannerOffset = 0xf9a8;
+constexpr size_t footpathPlannerOffset = 0xfa08;
+constexpr size_t parallelModeOffset = 0xf6a0;
+constexpr size_t dragOffset = 0xd34c;
+constexpr size_t cursorOffset = 0xf9c;
 constexpr size_t validOffset = 0x315;
 constexpr size_t startNodeOffset = 0x428;
 constexpr size_t endNodeOffset = 0x430;
@@ -45,7 +45,8 @@ constexpr size_t endAttachedOffset = 0x749;
 constexpr size_t edgesOffset = 0x2b0;
 constexpr size_t edgeStartOffset = 0x20;
 constexpr size_t edgeEndOffset = 0x28;
-constexpr size_t terrainOffset = 0xed8;
+constexpr size_t terrainOffset = 0xf78;
+constexpr size_t buildingsOffset = 0x1098;
 
 constexpr unsigned char roadToolBytes[] = {
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x7c, 0x24, 0x10,
@@ -53,7 +54,7 @@ constexpr unsigned char roadToolBytes[] = {
 };
 constexpr unsigned char railToolBytes[] = {
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x55, 0x48, 0x8b, 0xec, 0x48, 0x83, 0xec, 0x70,
-    0x80, 0xb9, 0xbc, 0x0f, 0x00, 0x00, 0x00
+    0x80, 0xb9, 0xec, 0x0f, 0x00, 0x00, 0x00
 };
 constexpr unsigned char buildRouteBytes[] = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41,
@@ -439,6 +440,8 @@ bool clearOfExistingRoads(const EdgeList& edges, const Point& center, float radi
     return true;
 }
 
+#include "JunctionGeometry.inl"
+
 bool boxCrossesRing(const Point& low, const Point& high, const Ring& ring) {
     const double nearX = std::max({double(low.x-ring.center.x), 0.0, double(ring.center.x-high.x)});
     const double nearZ = std::max({double(low.z-ring.center.z), 0.0, double(ring.center.z-high.z)});
@@ -495,8 +498,8 @@ bool clearOfBuildings(const Ring& ring) {
         return false;
     }
     const auto* world = read<const unsigned char*>(host->exeBase, worldPointerRva);
-    if (!world || !host->readablePtr(world + 0xff8, sizeof(void*))) return false;
-    auto* buildings = read<void*>(world, 0xff8);
+    if (!world || !host->readablePtr(world + buildingsOffset, sizeof(void*))) return false;
+    auto* buildings = read<void*>(world, buildingsOffset);
     if (!buildings || !host->readablePtr(buildings, sizeof(void*))) return false;
     const unsigned types = buildingTypeCount(buildings);
     if (types > 65536) return false;
@@ -722,11 +725,11 @@ bool prepareArc(Object planner, const Ring& ring, size_t arc, int kind, int surf
 
 void clearHover() {
     // Native route placement uses these pick results for attachments to other networks.
-    constexpr size_t pointerRvas[] = {0x9e4558, 0x9e4560, 0x9e45a0, 0x9e4590, 0x9e45b0, 0x9e45d8, 0x9e45e0, 0x9e45e8};
+    constexpr size_t pointerRvas[] = {0xa2e608, 0xa2e610, 0xa2e650, 0xa2e640, 0xa2e660, 0xa2e688, 0xa2e690, 0xa2e698};
     const uintptr_t empty = 0;
     for (auto rva : pointerRvas) std::memcpy(host->exeBase + rva, &empty, sizeof(empty));
-    host->exeBase[0x9e4568] = 0;
-    host->exeBase[0x9e45f8] = 0;
+    host->exeBase[0xa2e618] = 0;
+    host->exeBase[0xa2e6a8] = 0;
 }
 
 using Baseline = std::unordered_set<Object>;
@@ -870,7 +873,7 @@ bool smoothSamples(const Point& start, const Point& end, const Point& center, fl
     // Cars ignore intervals <= 3 m. Reduce only the completed road geometry,
     // after native short-edge connection checks have finished. Keep both margins.
     const size_t outputCount = road
-        ? std::min(count, std::max<size_t>(2, static_cast<size_t>((length - from - to) / 5.0) + 1))
+        ? std::min(count, std::max<size_t>(2, static_cast<size_t>((length - from - to) / 3.25) + 1))
         : count;
     positions.resize(outputCount);
     for (size_t i = 0; i < outputCount; ++i) {
@@ -1045,7 +1048,7 @@ void networkTool(Object controller, int kind, int surface, Network network) {
         state.wheelSteps = 0;
         if (!held) state.swallowRelease = false;
     };
-    if (!(footpath ? supportsGroundFootpath(kind, surface) : railway ? supportsGroundRail(kind, surface) : supportsGroundRoad(kind)) || controller[0xfbc] || controller[0xfbe] || controller[0xfc3] || controller[dragOffset]) {
+    if (!(footpath ? supportsGroundFootpath(kind, surface) : railway ? supportsGroundRail(kind, surface) : supportsGroundRoad(kind)) || controller[0xfec] || controller[0xfee] || controller[0xff3] || controller[dragOffset]) {
         if (state.swallowRelease) finishCapturedClick();
         else {
             state.enabled = false;
@@ -1143,13 +1146,13 @@ extern "C" __declspec(dllexport) unsigned TsmPluginApiVersion() { return TSM_API
 extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPluginInfo* info) {
     if (!api || !info || api->apiVersion != TSM_API_VERSION || api->structSize < sizeof(TsmHost) ||
         !api->log || !api->findIatSlot || !api->patchIat || !api->readablePtr || !api->installInlineHook ||
-        !api->exeBase || api->exeSize != 0xa9d000) return 1;
+        !api->exeBase || api->exeSize != 0xae9000) return 1;
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(api->exeBase);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
         static_cast<size_t>(dos->e_lfanew) > api->exeSize - sizeof(IMAGE_NT_HEADERS64)) return 1;
     const auto* pe = reinterpret_cast<const IMAGE_NT_HEADERS64*>(api->exeBase + dos->e_lfanew);
     if (pe->Signature != IMAGE_NT_SIGNATURE || pe->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
-        pe->FileHeader.TimeDateStamp != 0x6a8d4087 ||
+        pe->FileHeader.TimeDateStamp != 0x6b05a574 ||
         std::memcmp(api->exeBase + roadToolRva, roadToolBytes, sizeof(roadToolBytes)) ||
         std::memcmp(api->exeBase + railToolRva, railToolBytes, sizeof(railToolBytes)) ||
         std::memcmp(api->exeBase + footpathToolRva, railToolBytes, sizeof(railToolBytes)) ||
@@ -1162,7 +1165,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         std::memcmp(api->exeBase + splitEdgeRva, splitEdgeBytes, sizeof(splitEdgeBytes)) ||
         std::memcmp(api->exeBase + rebuildEdgeRva, rebuildEdgeBytes, sizeof(rebuildEdgeBytes)) ||
         std::memcmp(api->exeBase + refreshNodeRva, refreshNodeBytes, sizeof(refreshNodeBytes))) {
-        api->log("[Easy Roundabouts] Unsupported executable. Expected Steam build 24922914.");
+        api->log("[Easy Roundabouts] Unsupported executable. Expected game 1.2.0.9 (PE 6B05A574).");
         return 1;
     }
     auto** height = api->findIatSlot(api->exeModule, "C3DDLL64.dll",
@@ -1209,7 +1212,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         }
     }
     info->name = "Easy Roundabouts";
-    info->version = "0.5.7";
+    info->version = "0.6.0";
     return 0;
 }
 
@@ -1227,6 +1230,7 @@ extern "C" __declspec(dllexport) int TsmPluginStart() {
     if (!host->installInlineHook(host->exeBase + roadToolRva, reinterpret_cast<void*>(&roadTool), &original,
                                  roadToolBytes, sizeof(roadToolBytes), "EasyRoundabouts.RoadTool")) return 1;
     nativeRoadTool = reinterpret_cast<RoadTool>(original);
+    installJunctionGeometry();
     original = nullptr;
     if (host->installInlineHook(host->exeBase + railToolRva, reinterpret_cast<void*>(&railTool), &original,
                                 railToolBytes, sizeof(railToolBytes), "EasyRoundabouts.RailTool")) {

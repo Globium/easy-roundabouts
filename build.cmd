@@ -11,4 +11,9 @@ if errorlevel 1 exit /b 1
 "%ROUNDABOUT_ZIG%" c++ -target x86_64-windows-gnu -std=c++17 -O2 -Wall -Wextra -Werror -UNDEBUG tests\ArcSmoke.cpp -o build\ArcSmoke.exe
 if errorlevel 1 exit /b 1
 build\ArcSmoke.exe
+if errorlevel 1 exit /b 1
+if "%~2"=="" exit /b 0
+"%ROUNDABOUT_ZIG%" c++ -target x86_64-windows-gnu -std=c++17 -O2 -Wall -Wextra -Werror -UNDEBUG tests\NativeCompatibility.cpp -o build\NativeCompatibility.exe
+if errorlevel 1 exit /b 1
+build\NativeCompatibility.exe "%~2"
 exit /b %errorlevel%
