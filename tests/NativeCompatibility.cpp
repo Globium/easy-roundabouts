@@ -70,6 +70,9 @@ int main(int argc,char** argv) {
     assert(TsmPluginInit(&api,&info)==0);
     assert(terrainHeight && terrainSize && terrainResolution && nativeDrawLine);
     assert(renderCamera && cameraPosition && cameraLookAt && cameraUp);
+    assert(previewContextSlot && previewBackbufferSlot);
+    assert(reinterpret_cast<unsigned char*>(previewContextSlot)==reinterpret_cast<unsigned char*>(engine)+0x1d86c8);
+    assert(reinterpret_cast<unsigned char*>(previewBackbufferSlot)==reinterpret_cast<unsigned char*>(engine)+0x1d8770);
     assert(buildingTypeCount && buildingFragmentCount && buildingType && buildingFragment);
     assert(TsmPluginStart()==0);
     installFootpathHookOnce();

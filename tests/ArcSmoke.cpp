@@ -190,8 +190,15 @@ int deferredHookStub(void* target, void* detour, void** trampoline,
     return 1;
 }
 bool buttonStub(void*, char*) { ++buttonCalls; return true; }
-void panelStub(void*) { ++panelCalls; }
+bool screenTarget = true;
+int targetAfterFlush = -1;
+bool targetStub() { return screenTarget; }
+void panelStub(void*) {
+    ++panelCalls;
+    if (targetAfterFlush >= 0) screenTarget = targetAfterFlush != 0;
+}
 void lineStub(void*, const Point* a, const Point* b, uint32_t color, void*) {
+    assert(screenTarget); // A line on an offscreen terrain mask would paint gravel.
     ++lineCalls;
     if (color == 0xffffff40) {
         ++labelCalls; panelsAtLabel = panelCalls;
@@ -441,6 +448,7 @@ int main() {
     nativeButtonDown = nativeButtonPress = buttonStub;
     nativeEndPanelDraw = panelStub;
     nativeDrawLine = lineStub;
+    previewTargetProbe = targetStub;
     state.planner = manager.data();
     state.updated = GetTickCount64();
     altHeld = rHeld = true;
@@ -454,16 +462,45 @@ int main() {
     rHeld = false;
     assert(filteredButtonDown(nullptr, rotation) && filteredButtonPress(nullptr, rotation) && buttonCalls == 3);
     rHeld = true;
+    auto* screenView = reinterpret_cast<ID3D11RenderTargetView*>(uintptr_t(1));
+    auto* maskView = reinterpret_cast<ID3D11RenderTargetView*>(uintptr_t(2));
+    ID3D11RenderTargetView* targetViews[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    assert(!onlyScreenTarget(targetViews, screenView));
+    targetViews[0] = maskView;
+    assert(!onlyScreenTarget(targetViews, screenView));
+    targetViews[0] = screenView;
+    assert(onlyScreenTarget(targetViews, screenView));
+    assert(!onlyScreenTarget(targetViews, nullptr));
+    targetViews[1] = maskView;
+    assert(!onlyScreenTarget(targetViews, screenView));
+    assert(!previewTargetsScreen()); // No engine/context binding must fail closed.
+
+    // The terrain-mask pass can be the first EndDraw after a failed placement.
+    // It must neither receive preview pixels nor consume this frame's preview.
+    screenTarget = false;
     publishPreview(ring, {45,2,20});
     endPanelDraw(nullptr);
-    assert(panelCalls == 1 && lineCalls > 300);
+    assert(panelCalls == 1 && lineCalls == 0);
+    screenTarget = true;
+    endPanelDraw(nullptr);
+    assert(panelCalls == 2 && lineCalls > 300);
     const auto once = lineCalls;
     endPanelDraw(nullptr);
-    assert(panelCalls == 2 && lineCalls == once);
+    assert(panelCalls == 3 && lineCalls == once);
     altHeld = false;
     publishPreview(ring, {45,2,20});
     endPanelDraw(nullptr);
-    assert(panelCalls == 3 && lineCalls == once);
+    assert(panelCalls == 4 && lineCalls == once);
+    altHeld = true;
+    publishPreview(ring, {45,2,20});
+    targetAfterFlush = 0;
+    endPanelDraw(nullptr);
+    assert(lineCalls == once); // Check the actual target AFTER the native flush.
+    targetAfterFlush = 1;
+    endPanelDraw(nullptr);
+    assert(lineCalls > once); // A later screen pass can still render the preview.
+    targetAfterFlush = -1;
+    altHeld = false;
 
     // Exercise the real hooked tool, preserving every selected ground-road variant.
     for (const auto variant : {std::array<int,2>{3,0}, {3,1}, {4,0}, {4,1}, {4,2}, {8,0}}) {
