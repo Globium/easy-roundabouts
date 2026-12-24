@@ -2,7 +2,7 @@
 
 Build roundabouts in **Workers & Resources: Soviet Republic** with a live preview and adjustable radius.
 
-**Current release:** 0.6.0 · **Supported game:** 1.2.0.9, Windows x64.
+**Current version:** 0.6.1 · **Supported game:** 1.2.0.9, Windows x64.
 
 [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3844163159) · [Report a bug](https://github.com/Globium/easy-roundabouts/issues/new/choose)
 
@@ -10,10 +10,14 @@ Build roundabouts in **Workers & Resources: Soviet Republic** with a live previe
 
 | Mod version | Game version | Release | ZIP |
 | --- | --- | --- | --- |
-| **0.6.0 (current)** | **1.2.0.9** | [Release notes](https://github.com/Globium/easy-roundabouts/releases/tag/v0.6.0) | [Download](https://github.com/Globium/easy-roundabouts/releases/download/v0.6.0/EasyRoundabouts-0.6.0-game-1.2.0.9.zip) |
+| **Current stable release** | **1.2.0.9** | [Release notes](https://github.com/Globium/easy-roundabouts/releases/latest) | [Installation ZIP under Assets](https://github.com/Globium/easy-roundabouts/releases/latest) |
 | 0.5.7 (legacy) | 1.1.1.13 | [Release notes](https://github.com/Globium/easy-roundabouts/releases/tag/v0.5.7) | [Download](https://github.com/Globium/easy-roundabouts/releases/download/v0.5.7/EasyRoundabouts-0.5.7-game-1.1.1.13.zip) |
 
 Choose the ZIP matching your game version and keep your existing INI when replacing the DLL. Stable versions are published as tagged releases with installation files and a supported game version.
+
+## Changes in 0.6.1
+
+Fixed the ring preview sometimes being drawn into terrain or other offscreen textures, which could create gravel deposit stripes after failed placement on slopes. Preview lines and diameter labels are now drawn only to the screen backbuffer. Existing terrain changes are not automatically repaired.
 
 ## Features
 

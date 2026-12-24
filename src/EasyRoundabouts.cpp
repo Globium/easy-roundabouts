@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <d3d11.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -135,6 +136,8 @@ RefreshInput previousRefresh = nullptr;
 InputButton nativeButtonDown = nullptr;
 InputButton nativeButtonPress = nullptr;
 EndPanelDraw nativeEndPanelDraw = nullptr;
+ID3D11DeviceContext** previewContextSlot = nullptr;
+ID3D11RenderTargetView** previewBackbufferSlot = nullptr;
 void** axisSlot = nullptr;
 
 enum class Network { Road, Rail, Footpath };
@@ -674,6 +677,64 @@ void drawDiameter(const Ring& ring) {
     text(label, height * 1.5f);
 }
 
+// DebugDrawLine submits immediately to the engine's D3D11 immediate context.
+// EndDraw also flushes panels into persistent textures, including the terrain
+// mask whose blue channel is the gravel deposit. Never draw our overlay there.
+bool onlyScreenTarget(ID3D11RenderTargetView* const* targets, ID3D11RenderTargetView* screen) {
+    if (!screen || targets[0] != screen) return false;
+    for (size_t i = 1; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+        if (targets[i]) return false;
+    return true;
+}
+
+bool previewTargetsScreen() {
+    if (!previewContextSlot || !previewBackbufferSlot) return false;
+    auto* context = *previewContextSlot;
+    auto* screen = *previewBackbufferSlot;
+    if (!context || !screen) return false;
+    ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets, nullptr);
+    const bool safe = onlyScreenTarget(targets, screen);
+    for (auto* target : targets) if (target) target->Release();
+    return safe;
+}
+
+using PreviewTargetProbe = bool (*)();
+PreviewTargetProbe previewTargetProbe = previewTargetsScreen;
+
+bool bindPreviewTarget(HMODULE engine) {
+    previewContextSlot = nullptr;
+    previewBackbufferSlot = nullptr;
+    if (!engine) return false;
+    const auto* base = reinterpret_cast<const unsigned char*>(engine);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* pe = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    const auto resolve = [&](const char* name, size_t offset, const unsigned char (&instruction)[3]) -> void* {
+        const auto* function = reinterpret_cast<const unsigned char*>(reinterpret_cast<void*>(GetProcAddress(engine, name)));
+        if (!function) return nullptr;
+        const auto begin = reinterpret_cast<uintptr_t>(base);
+        const auto end = begin + pe->OptionalHeader.SizeOfImage;
+        const auto address = reinterpret_cast<uintptr_t>(function) + offset;
+        if (address < begin || address > end - 7) return nullptr;
+        const auto* op = reinterpret_cast<const unsigned char*>(address);
+        if (std::memcmp(op, instruction, 3)) return nullptr;
+        int32_t displacement = 0;
+        std::memcpy(&displacement, op + 3, sizeof(displacement));
+        const auto slot = static_cast<uintptr_t>(static_cast<intptr_t>(address + 7) + displacement);
+        return slot >= begin && slot <= end - sizeof(void*) ? reinterpret_cast<void*>(slot) : nullptr;
+    };
+    constexpr unsigned char contextLoad[] = {0x48, 0x8b, 0x0d};
+    constexpr unsigned char backbufferAddress[] = {0x4c, 0x8d, 0x05};
+    // Resolve the very same context used by DebugDrawLine's DrawPrimitiveDirect
+    // and the live backbuffer view passed by SetRenderTargetsDefault. Read the
+    // slots each time: resize recreates the backbuffer. Unknown bindings fail closed.
+    previewContextSlot = static_cast<ID3D11DeviceContext**>(resolve(
+        "?DrawPrimitiveDirect@C3DAPI_D3D11_DEVICE@@UEAAXW4_C3D_PRIMITIVE_TYPE@@IPEBXI@Z", 0x4a, contextLoad));
+    previewBackbufferSlot = static_cast<ID3D11RenderTargetView**>(resolve(
+        "?SetRenderTargetsDefault@C3DAPI_D3D11_DEVICE@@UEAAXH@Z", 0x55, backbufferAddress));
+    return previewContextSlot && previewBackbufferSlot;
+}
+
 void endPanelDraw(void* panel) {
     Preview snapshot;
     bool render = false;
@@ -686,7 +747,7 @@ void endPanelDraw(void* panel) {
                  GetTickCount64() - snapshot.updated <= 150;
     }
     nativeEndPanelDraw(panel);
-    if (render) {
+    if (render && previewTargetProbe && previewTargetProbe()) {
         renderedSerial = snapshot.serial;
         drawRing(snapshot.ring, snapshot.cursor);
         // Diameter strokes share the outline render stage and need no UI font.
@@ -1184,6 +1245,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
     if (draw) nativeDrawLine = reinterpret_cast<DrawLine>(*draw);
     if (api->engineModule) {
         const auto engine = reinterpret_cast<HMODULE>(api->engineModule);
+        bindPreviewTarget(engine);
         renderCamera = reinterpret_cast<RenderCamera>(reinterpret_cast<void*>(GetProcAddress(engine,
             "?RenderingGetCamera@C3D_MIDDLEPOINT@@QEAAPEAVC3D_CAMERA@@XZ")));
         cameraPosition = reinterpret_cast<CameraVector>(reinterpret_cast<void*>(GetProcAddress(engine,
@@ -1212,7 +1274,7 @@ extern "C" __declspec(dllexport) int TsmPluginInit(const TsmHost* api, TsmPlugin
         }
     }
     info->name = "Easy Roundabouts";
-    info->version = "0.6.0";
+    info->version = "0.6.1";
     return 0;
 }
 
@@ -1261,9 +1323,12 @@ extern "C" __declspec(dllexport) int TsmPluginStart() {
             reinterpret_cast<void*>(&filteredButtonPress), &button, "EasyRoundabouts.CameraPress"))
         nativeButtonPress = reinterpret_cast<InputButton>(button);
     void* endDraw = nullptr;
-    if (host->patchIat(host->exeModule, "C3DDLL64.dll", "?EndDraw@C3D_PANEL2D@@QEAAXXZ",
+    if (previewContextSlot && previewBackbufferSlot &&
+        host->patchIat(host->exeModule, "C3DDLL64.dll", "?EndDraw@C3D_PANEL2D@@QEAAXXZ",
             reinterpret_cast<void*>(&endPanelDraw), &endDraw, "EasyRoundabouts.PreviewRender"))
         nativeEndPanelDraw = reinterpret_cast<EndPanelDraw>(endDraw);
+    host->log("[Easy Roundabouts] Preview render-target guard %s; offscreen terrain/resource textures excluded.",
+              previewContextSlot && previewBackbufferSlot ? "enabled" : "unavailable; preview disabled");
     host->log("[Easy Roundabouts] Building footprint guard %s.",
               buildingTypeCount && buildingFragmentCount && buildingType && buildingFragment ? "enabled" : "unavailable; placement will be rejected");
     host->log("[Easy Roundabouts] Camera-facing diameter %s.",
