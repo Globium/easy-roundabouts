@@ -4,3 +4,9 @@
 /research/
 *.lib
 *.pdb
+
+# Local diagnostics and credentials
+*.log
+*.dmp
+.env
+.env.*

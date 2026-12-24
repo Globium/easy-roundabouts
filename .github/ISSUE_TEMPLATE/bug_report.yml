@@ -1,0 +1,41 @@
+name: Bug report / Сообщение об ошибке
+description: Report a problem with Easy Roundabouts / Сообщить о проблеме
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please describe the problem and attach the log from a session where it occurred.
+        Опишите проблему и приложите лог запуска, в котором она возникла.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened? / Что произошло?
+      description: Include the expected result. / Укажите также ожидаемый результат.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce / Как повторить
+      description: Include the selected tool and key combination. / Укажите выбранный инструмент и сочетание клавиш.
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Logs and screenshots / Логи и скриншоты
+      description: |
+        Drag tesmioloader.log here. It is normally beside tesmioloader.dll and includes game, loader and plugin versions.
+        For visual problems, add a screenshot or short video. For control problems, add the INI and its location.
+        If an extension is rejected, use ZIP. Check paths for your personal Windows username before posting.
+        Перетащите сюда tesmioloader.log (обычно рядом с tesmioloader.dll): он содержит версии игры, загрузчика и плагинов.
+        Для визуальной проблемы добавьте скриншот или видео, для проблемы с управлением — INI и путь к нему.
+        Если расширение не принимается, используйте ZIP. Перед отправкой проверьте пути на наличие личного имени пользователя Windows.
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional details / Дополнительно
+      description: Does it happen with other plugins disabled? Mention anything else that may help. / Повторяется ли с отключёнными другими плагинами? Добавьте полезные детали, если они есть.
