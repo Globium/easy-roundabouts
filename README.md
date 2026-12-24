@@ -6,6 +6,15 @@ Build roundabouts in **Workers & Resources: Soviet Republic** with a live previe
 
 [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3844163159) · [Report a bug](https://github.com/Globium/easy-roundabouts/issues/new/choose)
 
+## Downloads
+
+| Mod version | Game version | Release | ZIP |
+| --- | --- | --- | --- |
+| **0.6.0 (current)** | **1.2.0.9** | [Release notes](https://github.com/Globium/easy-roundabouts/releases/tag/v0.6.0) | [Download](https://github.com/Globium/easy-roundabouts/releases/download/v0.6.0/EasyRoundabouts-0.6.0-game-1.2.0.9.zip) |
+| 0.5.7 (legacy) | 1.1.1.13 | [Release notes](https://github.com/Globium/easy-roundabouts/releases/tag/v0.5.7) | [Download](https://github.com/Globium/easy-roundabouts/releases/download/v0.5.7/EasyRoundabouts-0.5.7-game-1.1.1.13.zip) |
+
+Choose the ZIP matching your game version and keep your existing INI when replacing the DLL. Stable versions are published as tagged releases with installation files and a supported game version.
+
 ## Features
 
 - Ground-level road rings, including narrow one-way roads, trolleybus roads and tram tracks.
